@@ -936,6 +936,10 @@ Token File:
     setup_debug_parser(subparsers)
     setup_status_parser(subparsers)
 
+    from ciris_manager_client.commands.owner_key import setup_owner_key_parser
+
+    setup_owner_key_parser(subparsers)
+
     return parser
 
 
@@ -1169,6 +1173,13 @@ def main() -> int:
 
         args.base_url = api_url
         return handle_auth_command(args)
+
+    # `owner-key` is the operator's own key, offline: it never calls the
+    # manager API, so it needs no token.
+    if args.command == "owner-key":
+        from ciris_manager_client.commands.owner_key import run as run_owner_key
+
+        return run_owner_key(args)
 
     # `status endpoints` probes public URLs and origin certs only - it never
     # calls the manager API. It must stay runnable WITHOUT a token, because the

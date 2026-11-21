@@ -1,0 +1,38 @@
+# The operator's v62 person key: one composite (ML-DSA-65 + Ed25519) key, the
+# Ed25519 half optionally on a YubiKey. It signs the bytes a persist draft hands
+# it (a COSE Sig_structure) with ONE composite signature, through verify's own
+# `ciris_crypto::composite` construction: the same crate and tag the genesis
+# ceremony tool signs with, so the bytes match it exactly.
+#
+# Its own workspace: no persist, no edge, no node.
+[package]
+name = "ciris-owner-signer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+default = []
+# The Ed25519 half on a YubiKey PIV slot (PKCS#11, libykcs11). Links cryptoki.
+pkcs11 = ["dep:ciris-keyring", "ciris-keyring/pkcs11", "dep:rpassword", "dep:pollster"]
+
+[dependencies]
+# Same tag as ~/CIRISServer-ceremony/tools/genesis-ceremony (v62 ceremony pin).
+ciris-crypto = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.4.0", version = "23", features = ["composite"] }
+ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.4.0", version = "23", default-features = false, features = ["std", "pqc"] }
+ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.4.0", version = "23", default-features = false, features = ["software"], optional = true }
+anyhow = "1"
+hex = "0.4"
+sha2 = "0.10"
+serde_json = "1"
+rand = "0.8"
+ed25519-dalek = "2"
+zeroize = "1"
+clap = { version = "4", features = ["derive"] }
+rpassword = { version = "7", optional = true }
+pollster = { version = "0.3", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
