@@ -66,6 +66,13 @@ CONTAINER_STOP_GRACE_SECONDS = 30
 # were still healthily progressing through cognitive bootstrap.
 DEFAULT_WAIT_FOR_WORK_MINUTES = 15
 
+# The shared GUI container runs on the FULL-deployment server (agents.ciris.ai),
+# never on the manager host. Reach it through that server's Docker API.
+GUI_SERVER_ID = "main"
+GUI_CONTAINER_NAME = "ciris-gui"
+# Healthcheck interval in the image is 30s, so the first verdict lands ~30s in.
+GUI_HEALTH_TIMEOUT_SECONDS = 150
+
 # Global deployment orchestrator instance
 _orchestrator: Optional["DeploymentOrchestrator"] = None
 
@@ -1166,26 +1173,18 @@ class DeploymentOrchestrator:
                             result["agent_image"] = container["Image"]
                             break
 
-            # Get GUI image
-            process = await asyncio.create_subprocess_exec(
-                "docker",
-                "ps",
-                "--format",
-                "json",
-                "--filter",
-                "name=ciris-gui",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, _ = await process.communicate()
+            # Get GUI image from the GUI server, not the manager host
+            def _gui_image() -> Optional[str]:
+                container = self._gui_docker_client().containers.get(GUI_CONTAINER_NAME)
+                tags = container.image.tags
+                return str(tags[0]) if tags else str(container.attrs.get("Image") or "") or None
 
-            if stdout:
-                for line in stdout.decode().strip().split("\n"):
-                    if line:
-                        container = json.loads(line)
-                        if "Image" in container:
-                            result["gui_image"] = container["Image"]
-                            break
+            try:
+                gui = await asyncio.to_thread(_gui_image)
+                if gui:
+                    result["gui_image"] = gui
+            except Exception as e:
+                logger.warning(f"Could not read GUI image on {GUI_SERVER_ID}: {e}")
 
         except Exception as e:
             logger.error(f"Failed to get current images: {e}")
@@ -1615,13 +1614,9 @@ class DeploymentOrchestrator:
                     return results
                 results["agent_image"] = notification.agent_image  # type: ignore[assignment]
 
-            # Pull GUI image if specified
+            # The GUI image is not pulled here: the manager host does not run
+            # the GUI. _update_gui_container pulls it on the GUI server.
             if notification.gui_image:
-                gui_result = await self._pull_single_image_with_retry(notification.gui_image, "GUI")
-                if not gui_result["success"]:
-                    results["success"] = False
-                    results["error"] = gui_result["error"]
-                    return results
                 results["gui_image"] = notification.gui_image  # type: ignore[assignment]
 
         except Exception as e:
@@ -2027,17 +2022,25 @@ class DeploymentOrchestrator:
         if notification.gui_image:
             # Normalize image name to lowercase for Docker compatibility
             gui_image = notification.gui_image.lower()
-            new_gui_digest = await self._get_local_image_digest(gui_image)
-            logger.info(f"New GUI image digest: {new_gui_digest}")
+            new_gui_digest, current_gui_digest = await self._get_gui_image_ids(gui_image)
+            logger.info(
+                f"GUI image on {GUI_SERVER_ID}: target={new_gui_digest} running={current_gui_digest}"
+            )
 
-            # Check if GUI container needs updating by comparing digests
-            # Try to get current GUI container digest
-            current_gui_digest = await self._get_container_image_digest("ciris-gui")
-            if new_gui_digest and new_gui_digest != current_gui_digest:
-                nginx_needs_update = True
-                logger.info(f"GUI/nginx needs update: {current_gui_digest} -> {new_gui_digest}")
+            if new_gui_digest and new_gui_digest == current_gui_digest:
+                logger.info("GUI image unchanged")
             else:
-                logger.info("GUI/nginx image unchanged")
+                # Either it differs, or we could not tell. Not knowing is not
+                # "unchanged": attempt the update, which fails loudly if the GUI
+                # host is unreachable, instead of reporting a silent success.
+                nginx_needs_update = True
+                if new_gui_digest and current_gui_digest:
+                    logger.info(f"GUI needs update: {current_gui_digest} -> {new_gui_digest}")
+                else:
+                    logger.warning(
+                        "Could not confirm the running GUI image matches the target; "
+                        "will attempt the GUI update"
+                    )
 
         # Check each agent to see if it needs updating based on version
         agents_needing_update: List[AgentInfo] = []
@@ -4327,6 +4330,212 @@ class DeploymentOrchestrator:
         # All timeout monitoring now handled by _monitor_and_restart_delayed_agent
         pass
 
+    def _gui_docker_client(self) -> Any:
+        """Docker client for the server that runs the shared GUI container."""
+        if not self.manager or not getattr(self.manager, "docker_client", None):
+            raise RuntimeError("No Docker client manager available for the GUI server")
+        return self.manager.docker_client.get_client(GUI_SERVER_ID)
+
+    async def _get_gui_image_ids(self, gui_image: str) -> tuple[Optional[str], Optional[str]]:
+        """Pull gui_image on the GUI server and compare it with the running GUI.
+
+        Returns (target image id, running container image id), with None for
+        whichever could not be determined. Both ids come from the same daemon,
+        so equality means the container already runs the target image.
+        """
+        import docker.errors
+
+        def _probe() -> tuple[Optional[str], Optional[str]]:
+            client = self._gui_docker_client()
+            target_id: Optional[str] = None
+            running_id: Optional[str] = None
+            try:
+                target_id = str(client.images.pull(gui_image).id)
+            except Exception as e:
+                logger.warning(f"Could not pull {gui_image} on {GUI_SERVER_ID}: {e}")
+            try:
+                container = client.containers.get(GUI_CONTAINER_NAME)
+                running_id = str(container.attrs.get("Image") or "") or None
+            except docker.errors.NotFound:
+                logger.warning(f"No {GUI_CONTAINER_NAME} container on {GUI_SERVER_ID}")
+            except Exception as e:
+                logger.warning(f"Could not inspect {GUI_CONTAINER_NAME} on {GUI_SERVER_ID}: {e}")
+            return target_id, running_id
+
+        try:
+            return await asyncio.to_thread(_probe)
+        except Exception as e:
+            logger.warning(f"GUI server {GUI_SERVER_ID} unreachable: {e}")
+            return None, None
+
+    @staticmethod
+    def _gui_run_kwargs(client: Any, old: Any) -> Dict[str, Any]:
+        """containers.run() kwargs that recreate the GUI the way it runs now.
+
+        Copies network, ports, restart policy, binds and operator-set env from
+        the existing container. Env baked into the old image (build hashes and
+        the like) is left out so the new image's own values apply. No
+        healthcheck override: the image's HEALTHCHECK is the source of truth.
+        """
+        if old is None:
+            return {
+                "ports": {"3000/tcp": 3000},
+                "restart_policy": {"Name": "unless-stopped"},
+                "environment": ["NEXT_TELEMETRY_DISABLED=1"],
+            }
+
+        host = old.attrs.get("HostConfig", {}) or {}
+        kwargs: Dict[str, Any] = {}
+
+        network_mode = host.get("NetworkMode")
+        if network_mode and network_mode != "default":
+            kwargs["network_mode"] = network_mode
+
+        if network_mode != "host":
+            ports: Dict[str, Any] = {}
+            for container_port, bindings in (host.get("PortBindings") or {}).items():
+                mapped = []
+                for b in bindings or []:
+                    host_port = int(b["HostPort"]) if b.get("HostPort") else None
+                    mapped.append((b["HostIp"], host_port) if b.get("HostIp") else host_port)
+                if mapped:
+                    ports[container_port] = mapped if len(mapped) > 1 else mapped[0]
+            if ports:
+                kwargs["ports"] = ports
+
+        restart = host.get("RestartPolicy") or {}
+        if restart.get("Name"):
+            kwargs["restart_policy"] = {
+                "Name": restart["Name"],
+                "MaximumRetryCount": restart.get("MaximumRetryCount", 0),
+            }
+
+        if host.get("Binds"):
+            kwargs["volumes"] = list(host["Binds"])
+
+        env = list((old.attrs.get("Config", {}) or {}).get("Env") or [])
+        try:
+            image_env = set(
+                (client.images.get(old.attrs["Image"]).attrs.get("Config", {}) or {}).get("Env")
+                or []
+            )
+            kwargs["environment"] = [e for e in env if e not in image_env]
+        except Exception as e:
+            # Without the old image we cannot tell operator env from baked-in
+            # env, and copying baked-in values would pin stale build metadata.
+            logger.warning(f"Could not read old GUI image env, not carrying env over: {e}")
+
+        return kwargs
+
+    async def _update_gui_container(self, gui_image: str) -> bool:
+        """Swap the GUI container on the GUI server to gui_image.
+
+        Pull, then stop and set aside the old container, start the new one and
+        wait for it to report healthy. If the new one fails, remove it and put
+        the old one back. The version history is recorded only after a swap
+        that actually happened.
+        """
+        import time
+
+        import docker.errors
+
+        backup_name = f"{GUI_CONTAINER_NAME}-previous"
+
+        def _swap() -> Optional[str]:
+            """Returns the deployed image reference, or None on failure."""
+            client = self._gui_docker_client()
+            image = client.images.pull(gui_image)
+            repo_digests = image.attrs.get("RepoDigests") or []
+            deployed_ref = repo_digests[0] if repo_digests else str(image.id)
+
+            try:
+                old = client.containers.get(GUI_CONTAINER_NAME)
+            except docker.errors.NotFound:
+                old = None
+
+            if old is not None and old.attrs.get("Image") == image.id:
+                logger.info(f"{GUI_CONTAINER_NAME} already runs {deployed_ref}")
+                return deployed_ref
+
+            run_kwargs = self._gui_run_kwargs(client, old)
+
+            try:
+                client.containers.get(backup_name).remove(force=True)
+            except docker.errors.NotFound:
+                pass
+
+            if old is not None:
+                old.stop(timeout=CONTAINER_STOP_GRACE_SECONDS)
+                old.rename(backup_name)
+
+            def _restore() -> None:
+                if old is None:
+                    return
+                try:
+                    old.rename(GUI_CONTAINER_NAME)
+                    old.start()
+                    logger.warning(f"Restored previous {GUI_CONTAINER_NAME} container")
+                except Exception as e:
+                    logger.error(f"Failed to restore previous {GUI_CONTAINER_NAME}: {e}")
+
+            try:
+                new = client.containers.run(
+                    gui_image, name=GUI_CONTAINER_NAME, detach=True, **run_kwargs
+                )
+            except Exception as e:
+                logger.error(f"Failed to start new {GUI_CONTAINER_NAME}: {e}")
+                try:
+                    client.containers.get(GUI_CONTAINER_NAME).remove(force=True)
+                except Exception:
+                    pass
+                _restore()
+                return None
+
+            deadline = time.time() + GUI_HEALTH_TIMEOUT_SECONDS
+            verdict = "timeout"
+            while time.time() < deadline:
+                new.reload()
+                state = new.attrs.get("State", {}) or {}
+                if state.get("Status") in ("exited", "dead"):
+                    verdict = f"container {state.get('Status')}"
+                    break
+                health = (state.get("Health") or {}).get("Status")
+                if health == "healthy" or (health is None and state.get("Status") == "running"):
+                    verdict = "healthy"
+                    break
+                if health == "unhealthy":
+                    verdict = "unhealthy"
+                    break
+                time.sleep(3)
+
+            if verdict != "healthy":
+                logger.error(f"New {GUI_CONTAINER_NAME} ({deployed_ref}) {verdict}; rolling back")
+                try:
+                    new.remove(force=True)
+                except Exception as e:
+                    logger.error(f"Failed to remove failed {GUI_CONTAINER_NAME}: {e}")
+                _restore()
+                return None
+
+            if old is not None:
+                try:
+                    old.remove()
+                except Exception as e:
+                    logger.warning(f"Could not remove {backup_name}: {e}")
+            logger.info(f"{GUI_CONTAINER_NAME} on {GUI_SERVER_ID} now runs {deployed_ref}")
+            return deployed_ref
+
+        try:
+            deployed_ref = await asyncio.to_thread(_swap)
+        except Exception as e:
+            logger.error(f"GUI update on {GUI_SERVER_ID} failed: {e}")
+            return False
+
+        if not deployed_ref:
+            return False
+        await self._store_container_version("gui", deployed_ref)
+        return True
+
     async def _update_nginx_container(
         self, gui_image: str, nginx_image: Optional[str] = None
     ) -> bool:
@@ -4343,115 +4552,12 @@ class DeploymentOrchestrator:
         try:
             success = True
 
-            # Update GUI container
+            # Update GUI container on the GUI server (not the manager host)
             if gui_image:
-                # Normalize image name to lowercase for Docker compatibility
                 gui_image = gui_image.lower()
-                logger.info(f"Updating GUI container to {gui_image}")
-                # Store previous image for rollback capability
-                await self._store_container_version("gui", gui_image)
-
-            # Pull the new image first
-            logger.info(f"Pulling GUI image: {gui_image}")
-            pull_result = await asyncio.create_subprocess_exec(
-                "docker",
-                "pull",
-                gui_image,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await pull_result.communicate()
-
-            if pull_result.returncode != 0:
-                logger.error(f"Failed to pull GUI image: {stderr.decode()}")
-                return False
-
-            # Find GUI container
-            result = await asyncio.create_subprocess_exec(
-                "docker",
-                "ps",
-                "--format",
-                "{{.Names}}",
-                "--filter",
-                "name=gui",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await result.communicate()
-
-            if result.returncode != 0:
-                logger.error(f"Failed to list GUI containers: {stderr.decode()}")
-                return False
-
-            gui_containers = stdout.decode().strip().split("\n")
-            gui_containers = [c for c in gui_containers if c]  # Remove empty strings
-
-            if not gui_containers:
-                logger.warning("No GUI container found to update")
-                # Don't return here - we might still need to update nginx
-            else:
-                for container_name in gui_containers:
-                    logger.info(f"Updating GUI container: {container_name}")
-
-                    # GUI is a standalone container, not managed by docker-compose
-                    # Stop the existing container
-                    stop_result = await asyncio.create_subprocess_exec(
-                        "docker",
-                        "stop",
-                        container_name,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    await stop_result.communicate()
-
-                    # Remove the old container
-                    rm_result = await asyncio.create_subprocess_exec(
-                        "docker",
-                        "rm",
-                        container_name,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    await rm_result.communicate()
-
-                    # Run new container with updated image
-                    # Use host network to match nginx configuration
-                    # Added proper health check to prevent zombie process accumulation
-                    run_result = await asyncio.create_subprocess_exec(
-                        "docker",
-                        "run",
-                        "-d",
-                        "--name",
-                        container_name,
-                        "--restart",
-                        "unless-stopped",
-                        "--network",
-                        "host",  # Use host network to match nginx
-                        "-e",
-                        "NEXT_PUBLIC_API_BASE_URL=https://agents.ciris.ai",
-                        "-e",
-                        "NEXT_TELEMETRY_DISABLED=1",
-                        "--health-cmd",
-                        "wget --no-verbose --tries=1 --spider http://localhost:3000 || exit 1",
-                        "--health-interval",
-                        "30s",
-                        "--health-timeout",
-                        "3s",
-                        "--health-retries",
-                        "3",
-                        "--health-start-period",
-                        "5s",
-                        gui_image,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    stdout, stderr = await run_result.communicate()
-
-                    if run_result.returncode != 0:
-                        logger.error(f"Failed to recreate GUI container: {stderr.decode()}")
-                        success = False
-                    else:
-                        logger.info(f"Successfully updated GUI container with image {gui_image}")
+                logger.info(f"Updating GUI container on {GUI_SERVER_ID} to {gui_image}")
+                if not await self._update_gui_container(gui_image):
+                    return False
 
             # Update nginx container if specified
             if nginx_image:
@@ -4600,6 +4706,11 @@ class DeploymentOrchestrator:
             # Don't fail deployment if cleanup fails
             logger.warning(f"Image cleanup failed (non-critical): {e}")
 
+    @staticmethod
+    def _container_versions_file(container_type: str) -> Path:
+        """One versions file per infrastructure container, shared by store and rollback."""
+        return Path(f"/tmp/ciris_manager_{container_type}_versions.json")
+
     async def _store_container_version(self, container_type: str, new_image: str) -> None:
         """
         Store container version history for rollback capability.
@@ -4611,7 +4722,7 @@ class DeploymentOrchestrator:
         try:
             # Store in a metadata file for infrastructure containers
             # Use /tmp for now as it's always writable
-            metadata_file = Path(f"/tmp/ciris_manager_{container_type}_versions.json")
+            metadata_file = self._container_versions_file(container_type)
             metadata_file.parent.mkdir(parents=True, exist_ok=True)
 
             versions = {}
@@ -4655,7 +4766,7 @@ class DeploymentOrchestrator:
         try:
             # Get target image
             if target_version in ["n-1", "n-2"]:
-                metadata_file = Path("/opt/ciris/metadata/gui_versions.json")
+                metadata_file = self._container_versions_file("gui")
                 if metadata_file.exists():
                     async with aiofiles.open(metadata_file, "r") as f:
                         content = await f.read()
@@ -4670,19 +4781,9 @@ class DeploymentOrchestrator:
             else:
                 target_image = target_version
 
-            logger.info(f"Rolling back GUI container to {target_image}")
-
-            # Update using docker-compose
-            compose_result = await asyncio.create_subprocess_exec(
-                *compose_cmd("-f", "/opt/ciris/docker-compose.yml", "up", "-d", "--no-deps", "gui"),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env={**os.environ, "CIRIS_GUI_IMAGE": target_image},
-            )
-            stdout, stderr = await compose_result.communicate()
-
-            if compose_result.returncode != 0:
-                logger.error(f"Failed to rollback GUI: {stderr.decode()}")
+            logger.info(f"Rolling back GUI container on {GUI_SERVER_ID} to {target_image}")
+            if not await self._update_gui_container(target_image):
+                logger.error("Failed to rollback GUI")
                 return False
 
             logger.info("GUI container rolled back successfully")
@@ -4705,7 +4806,7 @@ class DeploymentOrchestrator:
         try:
             # Get target image
             if target_version in ["n-1", "n-2"]:
-                metadata_file = Path("/opt/ciris/metadata/nginx_versions.json")
+                metadata_file = self._container_versions_file("nginx")
                 if metadata_file.exists():
                     async with aiofiles.open(metadata_file, "r") as f:
                         content = await f.read()

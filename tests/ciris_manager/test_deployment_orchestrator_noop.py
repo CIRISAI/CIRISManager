@@ -66,6 +66,7 @@ class TestNoOpDeployment:
         # For agent image, return same digest for both
         orchestrator._get_local_image_digest = AsyncMock(return_value="sha256:abc123")
         orchestrator._get_container_image_digest = AsyncMock(return_value="sha256:abc123")
+        orchestrator._get_gui_image_ids = AsyncMock(return_value=("sha256:abc123", "sha256:abc123"))
 
         # Create test agents
         agents = [
@@ -132,6 +133,7 @@ class TestNoOpDeployment:
         # Mock different digests - images have changed
         orchestrator._get_local_image_digest = AsyncMock(return_value="sha256:xyz789")
         orchestrator._get_container_image_digest = AsyncMock(return_value="sha256:abc123")
+        orchestrator._get_gui_image_ids = AsyncMock(return_value=("sha256:xyz789", "sha256:abc123"))
 
         # Create test agents
         agents = [
@@ -211,6 +213,7 @@ class TestNoOpDeployment:
         # Mock the digest checks to show GUI needs updating
         orchestrator._get_local_image_digest = AsyncMock(return_value="sha256:new789")
         orchestrator._get_container_image_digest = AsyncMock(return_value="sha256:old456")
+        orchestrator._get_gui_image_ids = AsyncMock(return_value=("sha256:new789", "sha256:old456"))
 
         # Start deployment
         status = await orchestrator.start_deployment(notification, agents)
@@ -248,6 +251,7 @@ class TestNoOpDeployment:
         # When no version is specified, it falls back to digest comparison
         orchestrator._get_local_image_digest = AsyncMock(return_value="sha256:newdigest")
         orchestrator._get_container_image_digest = AsyncMock(return_value=None)  # No current digest
+        orchestrator._get_gui_image_ids = AsyncMock(return_value=("sha256:newdigest", None))
 
         # Mock the background deployment task (async method)
         orchestrator._run_deployment = AsyncMock()
