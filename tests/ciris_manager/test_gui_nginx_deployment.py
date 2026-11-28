@@ -8,7 +8,6 @@ from unittest.mock import Mock, AsyncMock, patch, MagicMock
 from pathlib import Path
 
 from ciris_manager.deployment import DeploymentOrchestrator
-from ciris_manager.models import UpdateNotification
 from ciris_manager.utils.compose_command import reset_compose_command_cache
 
 
@@ -42,64 +41,49 @@ class TestGuiNginxDeployment:
 
     @pytest.mark.asyncio
     async def test_gui_only_update(self, orchestrator):
-        """Test updating only the GUI container."""
-        notification = UpdateNotification(
-            agent_image="ghcr.io/cirisai/ciris-agent:v1.0.0",
-            gui_image="ghcr.io/cirisai/ciris-gui:v2.0.0",
-            message="GUI update only",
-        )
+        """GUI update goes to the GUI server's Docker API, not the local CLI."""
+        orchestrator._update_gui_container = AsyncMock(return_value=True)
 
-        # Mock subprocess calls
         with patch("asyncio.create_subprocess_exec") as mock_subprocess:
-            mock_process = AsyncMock()
-            mock_process.communicate.return_value = (b"", b"")
-            mock_process.returncode = 0
-            mock_subprocess.return_value = mock_process
-
-            # Mock file operations
-            with patch("pathlib.Path.exists", return_value=False):
-                with patch("pathlib.Path.mkdir"):
-                    with patch("builtins.open", MagicMock()):
-                        result = await orchestrator._update_nginx_container(
-                            gui_image=notification.gui_image, nginx_image=None
-                        )
+            result = await orchestrator._update_nginx_container(
+                gui_image="ghcr.io/cirisai/ciris-gui:v2.0.0", nginx_image=None
+            )
 
         assert result is True
-        # Verify docker pull was called for GUI image
-        mock_subprocess.assert_any_call(
-            "docker", "pull", "ghcr.io/cirisai/ciris-gui:v2.0.0", stdout=-1, stderr=-1
+        orchestrator._update_gui_container.assert_awaited_once_with(
+            "ghcr.io/cirisai/ciris-gui:v2.0.0"
         )
+        mock_subprocess.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_gui_update_failure_fails_deployment(self, orchestrator):
+        orchestrator._update_gui_container = AsyncMock(return_value=False)
+        result = await orchestrator._update_nginx_container(
+            gui_image="ghcr.io/cirisai/ciris-gui:v2.0.0", nginx_image=None
+        )
+        assert result is False
 
     @pytest.mark.asyncio
     async def test_nginx_and_gui_update(self, orchestrator):
         """Test updating both nginx and GUI containers."""
-        notification = UpdateNotification(
-            agent_image="ghcr.io/cirisai/ciris-agent:v1.0.0",
-            gui_image="ghcr.io/cirisai/ciris-gui:v2.0.0",
-            nginx_image="nginx:1.25.0",
-            message="Full infrastructure update",
-        )
+        orchestrator._update_gui_container = AsyncMock(return_value=True)
 
-        # Mock subprocess calls
         with patch("asyncio.create_subprocess_exec") as mock_subprocess:
             mock_process = AsyncMock()
             mock_process.communicate.return_value = (b"", b"")
             mock_process.returncode = 0
             mock_subprocess.return_value = mock_process
 
-            # Mock file operations
             with patch("pathlib.Path.exists", return_value=False):
                 with patch("pathlib.Path.mkdir"):
                     with patch("builtins.open", MagicMock()):
                         result = await orchestrator._update_nginx_container(
-                            gui_image=notification.gui_image, nginx_image=notification.nginx_image
+                            gui_image="ghcr.io/cirisai/ciris-gui:v2.0.0",
+                            nginx_image="nginx:1.25.0",
                         )
 
         assert result is True
-        # Verify docker pull was called for both images
-        mock_subprocess.assert_any_call(
-            "docker", "pull", "ghcr.io/cirisai/ciris-gui:v2.0.0", stdout=-1, stderr=-1
-        )
+        orchestrator._update_gui_container.assert_awaited_once()
         mock_subprocess.assert_any_call("docker", "pull", "nginx:1.25.0", stdout=-1, stderr=-1)
 
     @pytest.mark.asyncio
@@ -149,51 +133,18 @@ class TestGuiNginxDeployment:
 
     @pytest.mark.asyncio
     async def test_gui_rollback(self, orchestrator, tmp_path):
-        """Test rolling back GUI container to previous version."""
-        # Setup version history
+        """GUI rollback reads the history the store writes and swaps via the GUI server."""
         version_file = tmp_path / "gui_versions.json"
         versions = {"current": "gui:v3.0.0", "n-1": "gui:v2.0.0", "n-2": "gui:v1.0.0"}
-        version_file.parent.mkdir(parents=True, exist_ok=True)
         with open(version_file, "w") as f:
             json.dump(versions, f)
 
-        # Mock subprocess calls
-        with patch("asyncio.create_subprocess_exec") as mock_subprocess:
-            mock_process = AsyncMock()
-            mock_process.communicate.return_value = (b"", b"")
-            mock_process.returncode = 0
-            mock_subprocess.return_value = mock_process
-
-            # Mock Path to use our temp file
-            original_path = Path
-
-            def mock_path_constructor(path_str):
-                if "gui_versions.json" in str(path_str):
-                    return version_file
-                return original_path(path_str)
-
-            with patch(
-                "ciris_manager.deployment.orchestrator.Path", side_effect=mock_path_constructor
-            ):
-                result = await orchestrator._rollback_gui_container("n-1")
+        orchestrator._update_gui_container = AsyncMock(return_value=True)
+        with patch.object(orchestrator, "_container_versions_file", return_value=version_file):
+            result = await orchestrator._rollback_gui_container("n-1")
 
         assert result is True
-        # Verify docker-compose was called with the rollback image
-        mock_subprocess.assert_called_with(
-            "docker-compose",
-            "-f",
-            "/opt/ciris/docker-compose.yml",
-            "up",
-            "-d",
-            "--no-deps",
-            "gui",
-            stdout=-1,
-            stderr=-1,
-            env={
-                "CIRIS_GUI_IMAGE": "gui:v2.0.0",
-                **orchestrator._rollback_gui_container.__globals__.get("os", Mock()).environ,
-            },
-        )
+        orchestrator._update_gui_container.assert_awaited_once_with("gui:v2.0.0")
 
     @pytest.mark.asyncio
     async def test_nginx_rollback(self, orchestrator, tmp_path):

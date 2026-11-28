@@ -1004,8 +1004,8 @@ class TestDeploymentOrchestrator:
             patch("asyncio.create_subprocess_exec") as mock_subprocess,
             patch("asyncio.sleep") as mock_sleep,
         ):
-            # Agent image fails with auth error then succeeds
-            # GUI image succeeds immediately
+            # Agent image fails with auth error then succeeds.
+            # The GUI image is not pulled on the manager host at all.
             mock_agent_fail = AsyncMock()
             mock_agent_fail.returncode = 1
             mock_agent_fail.communicate.return_value = (b"", b"401 unauthorized")
@@ -1014,18 +1014,14 @@ class TestDeploymentOrchestrator:
             mock_agent_success.returncode = 0
             mock_agent_success.communicate.return_value = (b"Agent pulled", b"")
 
-            mock_gui_success = AsyncMock()
-            mock_gui_success.returncode = 0
-            mock_gui_success.communicate.return_value = (b"GUI pulled", b"")
-
-            mock_subprocess.side_effect = [mock_agent_fail, mock_agent_success, mock_gui_success]
+            mock_subprocess.side_effect = [mock_agent_fail, mock_agent_success]
 
             result = await orchestrator._pull_images(update_notification)
 
             assert result["success"] is True
             assert result["agent_image"] == update_notification.agent_image
             assert result["gui_image"] == update_notification.gui_image
-            assert mock_subprocess.call_count == 3  # 2 agent + 1 gui
+            assert mock_subprocess.call_count == 2  # agent retry only; no local GUI pull
             mock_sleep.assert_called_once_with(10)
 
     @pytest.mark.asyncio
