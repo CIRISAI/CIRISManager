@@ -4728,16 +4728,13 @@ class DeploymentOrchestrator:
     async def _trigger_image_cleanup(self) -> None:
         """Trigger Docker image cleanup to maintain only n-2 versions."""
         try:
-            from ciris_manager.docker_image_cleanup import DockerImageCleanup
-
-            # Clean up keeping n-2 versions
-            cleanup = DockerImageCleanup(versions_to_keep=3)  # Current, n-1, n-2
-            results = await cleanup.cleanup_images()
-
-            if results:
-                total_removed = sum(results.values())
-                if total_removed > 0:
-                    logger.info(f"Image cleanup removed {total_removed} old images")
+            if not self.manager or not hasattr(self.manager, "cleanup_images_on_servers"):
+                return
+            # Current, n-1, n-2 on each agent server (not the manager host)
+            results = await self.manager.cleanup_images_on_servers()
+            total_removed = sum(r.get("removed_count", 0) for r in results.values())
+            if total_removed > 0:
+                logger.info(f"Image cleanup removed {total_removed} old images")
         except Exception as e:
             # Don't fail deployment if cleanup fails
             logger.warning(f"Image cleanup failed (non-critical): {e}")

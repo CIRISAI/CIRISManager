@@ -119,7 +119,7 @@ class TestDockerImageCleanup:
 
         # Should remove only the oldest (keeping 2 versions)
         assert removed == 1
-        mock_docker_client.images.remove.assert_called_once_with("sha256:oldest", force=True)
+        mock_docker_client.images.remove.assert_called_once_with("sha256:oldest")
 
     def test_cleanup_keeps_running_images(self, cleanup_service, mock_docker_client):
         """Test cleanup keeps images in use."""
@@ -192,3 +192,58 @@ class TestDockerImageCleanup:
 
         # Check prune was called
         mock_docker_client.images.prune.assert_called_once()
+
+
+def _img(id_, tag, created):
+    img = Mock()
+    img.id = id_
+    img.tags = [tag]
+    img.attrs = {"Created": created}
+    return img
+
+
+class TestImageCleanupSafety:
+    """Guards added when cleanup was pointed at the agent servers (2026-11-28)."""
+
+    def test_uses_given_client_not_local_daemon(self):
+        client = MagicMock()
+        with patch("ciris_manager.docker_image_cleanup.docker.from_env") as from_env:
+            cleanup = DockerImageCleanup(client=client)
+        from_env.assert_not_called()
+        assert cleanup.client is client
+
+    def test_stopped_container_image_counts_as_in_use(self):
+        client = MagicMock()
+        DockerImageCleanup(client=client).get_running_images()
+        client.containers.list.assert_called_once_with(all=True)
+
+    def test_rollback_tag_is_kept(self):
+        client = MagicMock()
+        cleanup = DockerImageCleanup(versions_to_keep=1, client=client)
+        repo = "ghcr.io/cirisai/ciris-gui"
+        images = [
+            _img("sha256:new", f"{repo}:latest", "2026-11-28T00:00:00Z"),
+            _img("sha256:rb", f"{repo}:rollback-20251215", "2025-12-15T00:00:00Z"),
+            _img("sha256:old", f"{repo}:old", "2025-01-01T00:00:00Z"),
+        ]
+        removed = cleanup.cleanup_repository_images(repo, images, set())
+        assert removed == 1
+        client.images.remove.assert_called_once_with("sha256:old")
+
+    @pytest.mark.asyncio
+    async def test_dry_run_removes_nothing(self):
+        client = MagicMock()
+        repo = "ghcr.io/cirisai/ciris-agent"
+        client.images.list.return_value = [
+            _img("sha256:a", f"{repo}:2.18.0-stable", "2026-11-01T00:00:00Z"),
+            _img("sha256:b", f"{repo}:2.9.6-stable", "2026-06-01T00:00:00Z"),
+        ]
+        client.containers.list.return_value = []
+        cleanup = DockerImageCleanup(versions_to_keep=1, client=client)
+
+        results = await cleanup.cleanup_images(target_repos=[repo], dry_run=True)
+
+        assert results[repo] == 1
+        assert cleanup.removed_tags == [f"{repo}:2.9.6-stable"]
+        client.images.remove.assert_not_called()
+        client.images.prune.assert_not_called()
