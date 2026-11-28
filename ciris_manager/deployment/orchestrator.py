@@ -190,6 +190,20 @@ class DeploymentOrchestrator:
                                 self.current_deployment = None
                                 self._save_state()
 
+                    # A current_deployment that is unknown or completed is a stale
+                    # lock: nothing will ever clear it, and every new deployment
+                    # would be refused as "already in progress". (A failed one keeps
+                    # the lock on purpose, until an operator cancels it.)
+                    if self.current_deployment:
+                        current = self.deployments.get(self.current_deployment)
+                        if current is None or current.status == "completed":
+                            logger.warning(
+                                f"Clearing stale current_deployment {self.current_deployment} "
+                                f"(status: {current.status if current else 'unknown'})"
+                            )
+                            self.current_deployment = None
+                            self._save_state()
+
                     # Also scan all deployments for stale in-progress status (where current_deployment was cleared)
                     stale_threshold = datetime.now(timezone.utc).timestamp() - (
                         10 * 60
@@ -2173,6 +2187,10 @@ class DeploymentOrchestrator:
             async with self._deployment_lock:
                 if self.current_deployment == deployment_id:
                     self.current_deployment = None
+                    # Persist the release. The status was usually saved as
+                    # completed already, so the save below would not run and a
+                    # restart would reload this deployment as still current.
+                    self._save_state()
 
             # Mark deployment as completed only if it's still in progress
             # (Don't override failed status set in exception handler)

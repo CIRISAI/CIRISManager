@@ -196,6 +196,37 @@ class TestDeploymentPersistence:
         assert dep2.status == "failed"
         assert dep2.message == "Deployment interrupted by manager restart"
 
+    @pytest.mark.parametrize("current_status", ["completed", None])
+    def test_load_state_clears_stale_current_deployment(self, orchestrator, current_status):
+        """A completed or unknown current_deployment must not survive a restart.
+
+        Production 2026-11-28: b0441029 finished as completed but the release of
+        current_deployment was never saved, so after the next restart every
+        notify was refused with "Deployment b0441029 already in progress".
+        """
+        deployments = {}
+        if current_status:
+            deployments["dep-done"] = {
+                "deployment_id": "dep-done",
+                "notification": {"gui_image": "ghcr.io/cirisai/ciris-gui:latest", "message": "m"},
+                "agents_total": 0,
+                "agents_updated": 0,
+                "agents_deferred": 0,
+                "agents_failed": 0,
+                "started_at": "2026-11-28T20:12:16+00:00",
+                "completed_at": "2026-11-28T20:12:16+00:00",
+                "status": current_status,
+                "message": "done",
+            }
+        with open(orchestrator.deployment_state_file, "w") as f:
+            json.dump({"deployments": deployments, "current_deployment": "dep-done"}, f)
+
+        orchestrator._load_state()
+
+        assert orchestrator.current_deployment is None
+        with open(orchestrator.deployment_state_file) as f:
+            assert json.load(f).get("current_deployment") is None
+
     def test_load_state_handles_missing_file(self, orchestrator):
         """Test that load_state handles missing state file gracefully."""
         # Ensure file doesn't exist
