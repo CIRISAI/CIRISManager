@@ -174,6 +174,9 @@ def _create_mock_docker_client(server_id, containers_map=None):
     mock_images.pull = Mock(return_value=None)
     mock_images.get = Mock(return_value=Mock(tags=["ghcr.io/cirisai/ciris-agent:1.5.1"]))
     mock_client.images = mock_images
+    # pull_image() streams the low-level API and checks each event for errors
+    mock_client.api = Mock()
+    mock_client.api.pull = Mock(side_effect=lambda *a, **k: iter([]))
 
     # Mock containers
     mock_containers = Mock()
