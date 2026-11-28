@@ -81,8 +81,8 @@ class TestSingleAgentDeployment:
 
                     # Verify image was pulled on correct server
                     docker_client = mock_manager.docker_client._clients["main"]
-                    docker_client.images.pull.assert_called_once_with(
-                        "ghcr.io/cirisai/ciris-agent:v1.4.5"
+                    docker_client.api.pull.assert_called_once_with(
+                        "ghcr.io/cirisai/ciris-agent", tag="v1.4.5", stream=True, decode=True
                     )
 
                     # Verify update check
@@ -122,7 +122,7 @@ class TestSingleAgentDeployment:
         """Test deployment failure when image pull fails."""
         # Mock image pull to raise an exception
         docker_client = mock_manager.docker_client._clients["main"]
-        docker_client.images.pull.side_effect = Exception("Registry unreachable")
+        docker_client.api.pull.side_effect = Exception("Registry unreachable")
 
         # Start deployment
         status = await orchestrator.start_single_agent_deployment(update_notification, test_agent)

@@ -33,6 +33,7 @@ from ciris_manager.models import (
 )
 from ciris_manager.docker_registry import DockerRegistryClient
 from ciris_manager.utils.compose_command import compose_cmd
+from ciris_manager.utils.docker_images import pull_image, rotated_log_config
 from ciris_manager.utils.log_sanitizer import sanitize_agent_id, sanitize_for_log
 
 # Import from helper modules
@@ -416,7 +417,7 @@ class DeploymentOrchestrator:
                     if not self.manager:
                         raise RuntimeError("Manager not initialized")
                     docker_client = self.manager.docker_client.get_client(agent.server_id)
-                    docker_client.images.pull(notification.agent_image)
+                    pull_image(docker_client, notification.agent_image)
                     logger.info(
                         f"Successfully pulled {notification.agent_image} on server {agent.server_id}"
                     )
@@ -3819,7 +3820,7 @@ class DeploymentOrchestrator:
                 # Pull the new image first
                 logger.info(f"Pulling image {target_image} on remote server {server_id}...")
                 try:
-                    docker_client.images.pull(target_image)
+                    pull_image(docker_client, target_image)
                     logger.info(f"Pulled image {target_image}")
                 except Exception as e:
                     logger.warning(f"Failed to pull image: {e}, continuing anyway")
@@ -3837,6 +3838,7 @@ class DeploymentOrchestrator:
                         network=old_config["networks"][0] if old_config["networks"] else None,
                         restart_policy=old_config["restart_policy"],
                         labels=old_config["labels"],
+                        log_config=rotated_log_config(),
                         detach=True,
                     )
                     new_container.start()
@@ -4386,7 +4388,7 @@ class DeploymentOrchestrator:
             target_id: Optional[str] = None
             running_id: Optional[str] = None
             try:
-                target_id = str(client.images.pull(gui_image).id)
+                target_id = str(pull_image(client, gui_image).id)
             except Exception as e:
                 logger.warning(f"Could not pull {gui_image} on {GUI_SERVER_ID}: {e}")
             try:
@@ -4480,7 +4482,7 @@ class DeploymentOrchestrator:
         def _swap() -> Optional[str]:
             """Returns the deployed image reference, or None on failure."""
             client = self._gui_docker_client()
-            image = client.images.pull(gui_image)
+            image = pull_image(client, gui_image)
             repo_digests = image.attrs.get("RepoDigests") or []
             deployed_ref = repo_digests[0] if repo_digests else str(image.id)
 
@@ -4516,7 +4518,11 @@ class DeploymentOrchestrator:
 
             try:
                 new = client.containers.run(
-                    gui_image, name=GUI_CONTAINER_NAME, detach=True, **run_kwargs
+                    gui_image,
+                    name=GUI_CONTAINER_NAME,
+                    detach=True,
+                    log_config=rotated_log_config(),
+                    **run_kwargs,
                 )
             except Exception as e:
                 logger.error(f"Failed to start new {GUI_CONTAINER_NAME}: {e}")
