@@ -168,3 +168,118 @@ async def test_already_current_is_noop(orchestrator):
     assert await orchestrator._update_gui_container(GUI_IMAGE) is True
     client.containers.run.assert_not_called()
     old.stop.assert_not_called()
+
+
+# --- GUI-only deployments run in the background ---------------------------
+# The pull on the GUI server took ~97s in production; nginx gives a request
+# 60s. Running the swap inside the request 504'd and the handler died before
+# swapping anything (2026-11-28).
+
+
+def _bg_orchestrator(tmp_path):
+    o = DeploymentOrchestrator(manager=Mock())
+    o.state_dir = tmp_path
+    o.deployment_state_file = tmp_path / "deployment_state.json"
+    o.deployments = {}
+    o.pending_deployments = {}
+    o.current_deployment = None
+    return o
+
+
+@pytest.mark.asyncio
+async def test_notify_returns_before_gui_work(tmp_path):
+    import asyncio
+
+    o = _bg_orchestrator(tmp_path)
+    gate = asyncio.Event()
+
+    async def slow_check(*_a, **_k):
+        await gate.wait()
+        return [], True
+
+    o._check_agents_need_update = slow_check
+    o._update_nginx_container = AsyncMock(return_value=True)
+    note = UpdateNotification(gui_image=GUI_IMAGE, message="gui")
+
+    deployment_id = await asyncio.wait_for(o.evaluate_and_stage(note, []), timeout=1)
+
+    assert o.deployments[deployment_id].status == "in_progress"
+    assert o.current_deployment == deployment_id
+    gate.set()
+    await asyncio.gather(*list(o._background_tasks))
+    assert o.deployments[deployment_id].status == "completed"
+    assert o.current_deployment is None
+    o._update_nginx_container.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_background_gui_failure_is_recorded(tmp_path):
+    import asyncio
+
+    o = _bg_orchestrator(tmp_path)
+    o._check_agents_need_update = AsyncMock(return_value=([], True))
+    o._update_nginx_container = AsyncMock(return_value=False)
+    note = UpdateNotification(gui_image=GUI_IMAGE, message="gui")
+
+    deployment_id = await o.evaluate_and_stage(note, [])
+    await asyncio.gather(*list(o._background_tasks))
+
+    assert o.deployments[deployment_id].status == "failed"
+    assert o.current_deployment is None
+
+
+@pytest.mark.asyncio
+async def test_unchanged_gui_completes_without_swap(tmp_path):
+    import asyncio
+
+    o = _bg_orchestrator(tmp_path)
+    o._check_agents_need_update = AsyncMock(return_value=([], False))
+    o._update_nginx_container = AsyncMock(return_value=True)
+    note = UpdateNotification(gui_image=GUI_IMAGE, message="gui")
+
+    deployment_id = await o.evaluate_and_stage(note, [])
+    await asyncio.gather(*list(o._background_tasks))
+
+    assert o.deployments[deployment_id].status == "completed"
+    o._update_nginx_container.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_notify_rejected_while_deployment_in_progress(tmp_path):
+    o = _bg_orchestrator(tmp_path)
+    o.current_deployment = "other"
+    note = UpdateNotification(gui_image=GUI_IMAGE, message="gui")
+    with pytest.raises(ValueError):
+        await o.evaluate_and_stage(note, [])
+
+
+@pytest.mark.asyncio
+async def test_launch_staged_gui_only_runs_in_background(tmp_path):
+    import asyncio
+
+    from ciris_manager.models import DeploymentStatus
+
+    o = _bg_orchestrator(tmp_path)
+    o._check_agents_need_update = AsyncMock(return_value=([], True))
+    o._update_nginx_container = AsyncMock(return_value=True)
+    note = UpdateNotification(gui_image=GUI_IMAGE, message="gui")
+    o.pending_deployments["d1"] = DeploymentStatus(
+        deployment_id="d1",
+        notification=note,
+        agents_total=0,
+        agents_updated=0,
+        agents_deferred=0,
+        agents_failed=0,
+        started_at=None,
+        staged_at="2026-11-28T00:00:00+00:00",
+        completed_at=None,
+        status="pending",
+        message="staged",
+        canary_phase=None,
+    )
+
+    assert await o.launch_staged_deployment("d1") is True
+    assert o.deployments["d1"].status == "in_progress"
+    await asyncio.gather(*list(o._background_tasks))
+    assert o.deployments["d1"].status == "completed"
+    o._update_nginx_container.assert_awaited_once()

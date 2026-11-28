@@ -667,39 +667,10 @@ class DeploymentOrchestrator:
                     canary_phase=None,
                 )
 
-            # Handle nginx-only updates immediately
+            # Handle nginx-only updates immediately, in the background
             if nginx_needs_update and not agents_needing_update:
                 logger.info("Only nginx/GUI needs updating - deploying immediately")
-                deployment_id = str(uuid4())
-
-                # Update GUI/nginx containers
-                nginx_updated = await self._update_nginx_container(
-                    notification.gui_image,  # type: ignore[arg-type]
-                    notification.nginx_image,
-                )
-
-                status = DeploymentStatus(
-                    deployment_id=deployment_id,
-                    notification=notification,
-                    agents_total=0,
-                    agents_updated=0,
-                    agents_deferred=0,
-                    agents_failed=0,
-                    started_at=datetime.now(timezone.utc).isoformat(),
-                    staged_at=None,
-                    completed_at=datetime.now(timezone.utc).isoformat(),
-                    status="completed" if nginx_updated else "failed",
-                    message="GUI container updated"
-                    if nginx_updated
-                    else "Failed to update GUI container",
-                    canary_phase=None,
-                )
-
-                # Add to deployments history
-                self.deployments[deployment_id] = status
-                self._save_state()
-
-                return status
+                return self._new_gui_only_deployment(notification)
 
             deployment_id = str(uuid4())
             status = DeploymentStatus(
@@ -851,6 +822,14 @@ class DeploymentOrchestrator:
             self.current_deployment = deployment_id
             self._save_state()
 
+            if deployment.notification and not deployment.notification.agent_image:
+                # GUI-only: the pull and health wait outlast an HTTP request,
+                # so run it in the background like an agent deployment.
+                deployment.agents_total = 0
+                self._spawn_gui_only_deployment(deployment_id, deployment.notification)
+                logger.info(f"Launched staged GUI-only deployment {deployment_id}")
+                return True
+
             # Get agents needing update
             from ciris_manager.docker_discovery import DockerAgentDiscovery
 
@@ -872,33 +851,9 @@ class DeploymentOrchestrator:
 
             # Check if this is a GUI-only update
             if nginx_needs_update and not agents_needing_update:
-                # Handle GUI-only update immediately
-                logger.info(f"Deployment {deployment_id} is GUI-only, updating directly")
-
-                # Update GUI/nginx containers
-                gui_image = deployment.notification.gui_image or ""
-                nginx_image = deployment.notification.nginx_image or ""
-                nginx_updated = await self._update_nginx_container(
-                    gui_image,
-                    nginx_image,
-                )
-
-                # Update deployment status
-                deployment.status = "completed" if nginx_updated else "failed"
-                deployment.completed_at = datetime.now(timezone.utc).isoformat()
-                deployment.message = (
-                    "GUI Update: GUI container updated successfully"
-                    if nginx_updated
-                    else "GUI Update: Failed to update GUI container"
-                )
-                # Ensure agents_total is 0 for GUI-only updates
+                logger.info(f"Deployment {deployment_id} is GUI-only, updating in background")
                 deployment.agents_total = 0
-                self.current_deployment = None
-                self._save_state()
-
-                logger.info(
-                    f"GUI-only deployment {deployment_id} {'succeeded' if nginx_updated else 'failed'}"
-                )
+                self._spawn_gui_only_deployment(deployment_id, deployment.notification)
                 return True
 
             # Start normal agent deployment in background
@@ -1287,16 +1242,16 @@ class DeploymentOrchestrator:
         """
         # Check if this is a GUI-only deployment (regardless of strategy)
         if notification.gui_image and not notification.agent_image:
-            # Check if GUI actually needs updating
-            agents_needing_update, nginx_needs_update = await self._check_agents_need_update(
-                notification, agents
-            )
-
-            if nginx_needs_update and not agents_needing_update:
-                logger.info(f"GUI-only deployment - executing immediately: {notification.message}")
-                # Start the deployment immediately for GUI-only updates
-                status = await self.start_deployment(notification, agents)
-                return cast(str, status.deployment_id)
+            # The check pulls on the GUI server and the swap waits for health:
+            # minutes, longer than the proxy allows a request. Return at once
+            # and do both in the background.
+            logger.info(f"GUI-only deployment - executing immediately: {notification.message}")
+            await self._run_deferred_recovery()
+            async with self._deployment_lock:
+                if self.current_deployment:
+                    raise ValueError(f"Deployment {self.current_deployment} already in progress")
+                status = self._new_gui_only_deployment(notification)
+            return cast(str, status.deployment_id)
 
         # All other deployments (agent updates) are staged for human review
         logger.info(f"Staging deployment for human review: {notification.message}")
@@ -4329,6 +4284,69 @@ class DeploymentOrchestrator:
         """
         # All timeout monitoring now handled by _monitor_and_restart_delayed_agent
         pass
+
+    def _new_gui_only_deployment(self, notification: UpdateNotification) -> DeploymentStatus:
+        """Record a new in-progress GUI-only deployment and start it. Caller holds the lock."""
+        deployment_id = str(uuid4())
+        status = DeploymentStatus(
+            deployment_id=deployment_id,
+            notification=notification,
+            agents_total=0,
+            agents_updated=0,
+            agents_deferred=0,
+            agents_failed=0,
+            started_at=datetime.now(timezone.utc).isoformat(),
+            staged_at=None,
+            completed_at=None,
+            status="in_progress",
+            message="GUI Update: in progress",
+            canary_phase=None,
+        )
+        self.deployments[deployment_id] = status
+        self.current_deployment = deployment_id
+        self._save_state()
+        self._spawn_gui_only_deployment(deployment_id, notification)
+        return status
+
+    def _spawn_gui_only_deployment(
+        self, deployment_id: str, notification: UpdateNotification
+    ) -> None:
+        """Run a GUI-only deployment in the background. Caller holds the lock."""
+        task = asyncio.create_task(self._run_gui_only_deployment(deployment_id, notification))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        self._register_deployment_task(deployment_id, task)
+
+    async def _run_gui_only_deployment(
+        self, deployment_id: str, notification: UpdateNotification
+    ) -> None:
+        """Check the GUI server, swap the GUI if needed, and record the outcome."""
+        status = self.deployments.get(deployment_id)
+        try:
+            _, needs_update = await self._check_agents_need_update(notification, [])
+            if not needs_update:
+                outcome, message = "completed", "GUI Update: image unchanged, nothing to do"
+            elif await self._update_nginx_container(
+                notification.gui_image or "", notification.nginx_image
+            ):
+                outcome, message = "completed", "GUI Update: GUI container updated successfully"
+            else:
+                outcome, message = "failed", "GUI Update: Failed to update GUI container"
+        except Exception as e:
+            logger.error(f"GUI-only deployment {deployment_id} failed: {e}", exc_info=True)
+            outcome, message = "failed", f"GUI Update: {e}"
+        finally:
+            async with self._deployment_lock:
+                if self.current_deployment == deployment_id:
+                    self.current_deployment = None
+
+        if status:
+            status.status = outcome
+            status.message = message
+            status.agents_total = 0
+            status.completed_at = datetime.now(timezone.utc).isoformat()
+            self._save_state()
+        logger.info(f"GUI-only deployment {deployment_id} {outcome}: {message}")
 
     def _gui_docker_client(self) -> Any:
         """Docker client for the server that runs the shared GUI container."""
