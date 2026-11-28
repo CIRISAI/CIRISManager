@@ -2,7 +2,7 @@
 Admin action commands for CIRIS CLI.
 
 This module provides commands for executing infrastructure-level
-admin actions on agents (identity-update, restart, pull-image).
+admin actions on agents (identity-update, restart, pull-image) and servers (prune-images).
 
 Note: Agent-side actions (pause/resume) must go through the H3ERE pipeline.
 """
@@ -242,6 +242,51 @@ class AdminCommands:
                 import traceback
 
                 traceback.print_exc()
+            return EXIT_ERROR
+
+    @staticmethod
+    def prune_images(ctx: CommandContext, args: Namespace) -> int:
+        """
+        Remove old Docker images on an agent server (dry run unless --apply).
+
+        Keeps images any container uses (running or stopped), the newest three
+        per repository, and rollback-tagged images.
+        """
+        try:
+            server_id = getattr(args, "server_id", None)
+            dry_run = not getattr(args, "apply", False)
+            result = ctx.client.cleanup_images(server_id=server_id, dry_run=dry_run)
+
+            if ctx.output_format == "json":
+                print(json.dumps(result, indent=2))
+                return EXIT_SUCCESS
+
+            failed = False
+            verb = "Would remove" if dry_run else "Removed"
+            for sid, info in result.get("servers", {}).items():
+                if info.get("error"):
+                    print(f"{sid}: error: {info['error']}", file=sys.stderr)
+                    failed = True
+                    continue
+                tags = info.get("removed_tags", [])
+                print(f"{sid}: {verb} {info.get('removed_count', 0)} image(s)")
+                for tag in tags:
+                    print(f"  {tag}")
+            if dry_run and not ctx.quiet:
+                print("\nDry run. Re-run with --apply to remove.")
+            return EXIT_ERROR if failed else EXIT_SUCCESS
+
+        except AuthenticationError as e:
+            print(f"Authentication error: {e}", file=sys.stderr)
+            return EXIT_AUTH_ERROR
+        except APIError as e:
+            if e.status_code == 404:
+                print(f"Unknown server: {getattr(args, 'server_id', None)}", file=sys.stderr)
+                return EXIT_NOT_FOUND
+            print(f"API error: {e}", file=sys.stderr)
+            return EXIT_API_ERROR
+        except Exception as e:
+            print(f"Error pruning images: {e}", file=sys.stderr)
             return EXIT_ERROR
 
     @staticmethod

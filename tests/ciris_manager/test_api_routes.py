@@ -504,6 +504,36 @@ class TestAPIRoutes:
         assert data["range"]["start"] == 8080
         assert data["range"]["end"] == 8200
 
+    def _with_servers(self, mock_manager):
+        mock_manager.docker_client = Mock()
+        mock_manager.docker_client.list_servers = Mock(return_value=["main", "scout1"])
+        mock_manager.deployment_orchestrator = Mock()
+        mock_manager.deployment_orchestrator.has_active_deployment = Mock(return_value=False)
+        mock_manager.cleanup_images_on_servers = AsyncMock(
+            return_value={"main": {"removed_count": 1, "removed_tags": ["x:1"], "dry_run": True}}
+        )
+
+    def test_image_cleanup_defaults_to_dry_run(self, client, mock_manager):
+        self._with_servers(mock_manager)
+        response = client.post("/manager/v1/images/cleanup?server_id=main")
+        assert response.status_code == 200
+        assert response.json()["dry_run"] is True
+        mock_manager.cleanup_images_on_servers.assert_awaited_once_with(
+            server_ids=["main"], dry_run=True
+        )
+
+    def test_image_cleanup_unknown_server(self, client, mock_manager):
+        self._with_servers(mock_manager)
+        response = client.post("/manager/v1/images/cleanup?server_id=nope")
+        assert response.status_code == 404
+
+    def test_image_cleanup_refused_during_deployment(self, client, mock_manager):
+        self._with_servers(mock_manager)
+        mock_manager.deployment_orchestrator.has_active_deployment.return_value = True
+        response = client.post("/manager/v1/images/cleanup?server_id=main&dry_run=false")
+        assert response.status_code == 409
+        mock_manager.cleanup_images_on_servers.assert_not_awaited()
+
     def test_get_default_env(self, client):
         """Test getting default env vars."""
         response = client.get("/manager/v1/env/default")

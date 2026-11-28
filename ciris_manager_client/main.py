@@ -758,6 +758,18 @@ def setup_admin_parser(subparsers):
     pull_parser.add_argument("agent_id", help="Agent ID")
     add_multi_occurrence_args(pull_parser)
 
+    # admin prune-images (server-level)
+    prune_parser = admin_subparsers.add_parser(
+        "prune-images",
+        help="Remove old Docker images on an agent server (dry run unless --apply)",
+    )
+    prune_parser.add_argument(
+        "server_id", nargs="?", help="Server ID (e.g. main, scout1); omit for all servers"
+    )
+    prune_parser.add_argument(
+        "--apply", action="store_true", help="Actually remove images (default: dry run)"
+    )
+
 
 def setup_debug_parser(subparsers):
     """Set up debug command subparser."""
@@ -1066,7 +1078,7 @@ def route_command(ctx: CommandContext, args: argparse.Namespace) -> int:
             if not args.admin_command:
                 print("Error: No admin subcommand specified", file=sys.stderr)
                 print(
-                    "Available commands: list, execute, identity-update, pull-image",
+                    "Available commands: list, execute, identity-update, pull-image, prune-images",
                     file=sys.stderr,
                 )
                 return EXIT_INVALID_ARGS
@@ -1077,6 +1089,7 @@ def route_command(ctx: CommandContext, args: argparse.Namespace) -> int:
                 "execute": "execute",
                 "identity-update": "identity_update",
                 "pull-image": "pull_image",
+                "prune-images": "prune_images",
             }
             handler_name = command_map.get(args.admin_command)
             if handler_name:

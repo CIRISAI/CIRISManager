@@ -1686,6 +1686,26 @@ class CIRISManagerClient:
             server_id=server_id,
         )
 
+    def cleanup_images(
+        self, server_id: Optional[str] = None, dry_run: bool = True
+    ) -> Dict[str, Any]:
+        """
+        Remove old Docker images on an agent server, or on all servers.
+
+        Args:
+            server_id: Server to clean (e.g. "main"); None for all servers
+            dry_run: Only report what would be removed (default True)
+
+        Returns:
+            Dict with dry_run and per-server removed_count / removed_tags / error
+        """
+        params: Dict[str, Any] = {"dry_run": str(dry_run).lower()}
+        if server_id:
+            params["server_id"] = server_id
+        response = self._request("POST", "/manager/v1/images/cleanup", params=params)
+        result: Dict[str, Any] = response.json()
+        return result
+
     # Utility Methods
 
     def ping(self) -> bool:
