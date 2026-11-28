@@ -2,6 +2,8 @@
 Test no-op deployment handling in deployment orchestrator.
 """
 
+import asyncio
+
 import pytest
 from unittest.mock import Mock, AsyncMock, patch
 
@@ -218,9 +220,12 @@ class TestNoOpDeployment:
         # Start deployment
         status = await orchestrator.start_deployment(notification, agents)
 
-        # Verify deployment completed immediately (GUI-only update with immediate strategy)
-        assert status.status == "completed"
+        # GUI-only updates return at once and finish in the background
+        assert status.status == "in_progress"
         assert status.agents_total == 0  # No agents affected in GUI-only update
+        await asyncio.gather(*list(orchestrator._background_tasks))
+        assert orchestrator.deployments[status.deployment_id].status == "completed"
+        assert orchestrator.current_deployment is None
 
     @pytest.mark.asyncio
     async def test_no_metadata_triggers_update(self, mock_manager, mock_registry_client, tmp_path):
