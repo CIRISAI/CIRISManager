@@ -283,3 +283,34 @@ async def test_launch_staged_gui_only_runs_in_background(tmp_path):
     await asyncio.gather(*list(o._background_tasks))
     assert o.deployments["d1"].status == "completed"
     o._update_nginx_container.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_run_deployment_persists_release_of_current(tmp_path):
+    """Finishing a deployment must save current_deployment=None, not just set it."""
+    from ciris_manager.models import DeploymentStatus
+
+    o = _bg_orchestrator(tmp_path)
+    note = UpdateNotification(gui_image=GUI_IMAGE, message="gui", strategy="immediate")
+    o.deployments["d1"] = DeploymentStatus(
+        deployment_id="d1",
+        notification=note,
+        agents_total=0,
+        agents_updated=0,
+        agents_deferred=0,
+        agents_failed=0,
+        started_at="2026-11-28T20:12:16+00:00",
+        staged_at=None,
+        completed_at=None,
+        status="in_progress",
+        message="",
+        canary_phase=None,
+    )
+    o.current_deployment = "d1"
+    saved = []
+    o._save_state = lambda: saved.append(o.current_deployment)
+
+    await o._run_deployment("d1", note, [])
+
+    assert o.current_deployment is None
+    assert saved and saved[-1] is None
