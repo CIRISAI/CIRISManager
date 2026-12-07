@@ -540,6 +540,7 @@ class CIRISManagerClient:
         metadata: Optional[Dict[str, Any]] = None,
         occurrence_id: Optional[str] = None,
         server_id: Optional[str] = None,
+        accept_store_deletion: bool = False,
     ) -> Dict[str, Any]:
         """
         Deploy a specific version to a single agent.
@@ -555,6 +556,9 @@ class CIRISManagerClient:
             metadata: Optional metadata for the deployment
             occurrence_id: Optional occurrence ID for multi-instance agents
             server_id: Optional server ID for multi-server agents
+            accept_store_deletion: Required when the release deletes the agent's
+                existing store (agent 3.0 on a 2.x agent). The manager refuses
+                the deployment without it.
 
         Returns:
             Deployment response with deployment_id and status
@@ -572,6 +576,8 @@ class CIRISManagerClient:
             payload["occurrence_id"] = occurrence_id
         if server_id:
             payload["server_id"] = server_id
+        if accept_store_deletion:
+            payload["accept_store_deletion"] = True
 
         response = self._request("POST", "/manager/v1/updates/deploy-single", json=payload)
         return response.json()
