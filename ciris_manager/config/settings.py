@@ -128,6 +128,32 @@ class ServerConfig(BaseModel):
         ),
     )
 
+    manager_hostname: Optional[str] = Field(
+        default=None,
+        description=(
+            "Main server only: a hostname of the manager's own (e.g. "
+            "'manager.ciris-services-1.ai'). nginx serves everything under "
+            "/manager/ on it and nothing else, so the manager API does not depend "
+            "on the web GUI's hostname. Its certificate must already exist at "
+            "/etc/letsencrypt/live/<manager_hostname>/ on that server."
+        ),
+    )
+
+    @field_validator("manager_hostname")
+    @classmethod
+    def _plain_hostname(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        import re
+
+        # The value is written into nginx.conf and a certificate path.
+        if not re.fullmatch(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", v):
+            raise ValueError(
+                "manager_hostname must be a plain lowercase hostname, "
+                "e.g. manager.ciris-services-1.ai"
+            )
+        return v
+
     @field_validator("web_client_origin")
     @classmethod
     def _bare_https_origin(cls, v: Optional[str]) -> Optional[str]:

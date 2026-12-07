@@ -135,6 +135,7 @@ class CIRISManager:
                     container_name=self.config.nginx.container_name,
                     hostname=main_server.hostname,
                     manager_address=f"{manager_vpc_ip}:8888",
+                    manager_hostname=main_server.manager_hostname,
                 )
                 logger.info(
                     f"✅ Initialized Nginx Manager for main server ({main_server.hostname})"
