@@ -277,11 +277,24 @@ class CIRISManagerClient:
         response = self._request("POST", "/manager/v1/agents", json=payload)
         return response.json()
 
-    def update_agent_config(self, agent_id: str, config: Dict[str, Any]) -> Dict[str, Any]:
-        """Update agent configuration."""
+    def update_agent_config(
+        self,
+        agent_id: str,
+        config: Dict[str, Any],
+        occurrence_id: Optional[str] = None,
+        server_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Update agent configuration (one instance of a multi-occurrence agent)."""
         self._validate_agent_id(agent_id)
         safe_id = quote(agent_id, safe="")
-        response = self._request("PATCH", f"/manager/v1/agents/{safe_id}/config", json=config)
+        params: Dict[str, str] = {}
+        if occurrence_id:
+            params["occurrence_id"] = occurrence_id
+        if server_id:
+            params["server_id"] = server_id
+        response = self._request(
+            "PATCH", f"/manager/v1/agents/{safe_id}/config", json=config, params=params
+        )
         return response.json()
 
     def delete_agent(self, agent_id: str) -> Dict[str, Any]:

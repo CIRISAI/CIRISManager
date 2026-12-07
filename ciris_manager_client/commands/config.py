@@ -247,7 +247,12 @@ class ConfigCommands:
 
             # Update via API
             update_data = {"environment": environment, "restart": True}
-            result = ctx.client.update_agent_config(agent_id, update_data)
+            result = ctx.client.update_agent_config(
+                agent_id,
+                update_data,
+                occurrence_id=getattr(args, "occurrence_id", None),
+                server_id=getattr(args, "server_id", None),
+            )
 
             if not ctx.quiet:
                 print(f"Configuration updated successfully for agent: {agent_id}", file=sys.stderr)

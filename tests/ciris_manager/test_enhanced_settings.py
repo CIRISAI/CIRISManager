@@ -534,3 +534,99 @@ class TestEnvFileParser:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestConfigUpdateOccurrence:
+    """config update targets one instance of a multi-occurrence agent."""
+
+    @pytest.fixture
+    def instances(self):
+        from ciris_manager.agent_registry import RegisteredAgent
+
+        default = RegisteredAgent(
+            agent_id="scout",
+            name="Scout",
+            port=8000,
+            template="scout",
+            compose_file="/opt/ciris/agents/scout/docker-compose.yml",
+            server_id="scout1",
+        )
+        second = RegisteredAgent(
+            agent_id="scout",
+            name="Scout",
+            port=8000,
+            template="scout",
+            compose_file="/opt/ciris/agents/scout/docker-compose-002.yml",
+            server_id="scout2",
+            occurrence_id="002",
+        )
+        return default, second
+
+    @pytest.fixture
+    def client(self, instances):
+        from fastapi import FastAPI
+        from ciris_manager.api.routes.dependencies import _get_auth_dependency_runtime
+
+        default, second = instances
+        manager = Mock()
+        manager.agent_registry = Mock()
+        manager.agent_registry.get_agents_by_agent_id = Mock(return_value=[default, second])
+        manager.agent_registry.get_agent = Mock(
+            side_effect=lambda agent_id, occurrence_id=None, server_id=None: (
+                second if occurrence_id == "002" or server_id == "scout2" else default
+            )
+        )
+
+        app = FastAPI()
+        app.state.manager = manager
+        app.dependency_overrides[_get_auth_dependency_runtime] = lambda: {
+            "email": "test@example.com"
+        }
+        app.include_router(create_routes(manager), prefix="/manager/v1")
+        return TestClient(app)
+
+    @staticmethod
+    def _files(opened):
+        compose = "services:\n  agent:\n    environment:\n      CIRIS_DB_URL: old\n"
+
+        def fake_open(path, mode="r", *args, **kwargs):
+            opened.append((str(path), mode))
+            f = AsyncMock()
+            f.read = AsyncMock(return_value=compose)
+            f.__aenter__ = AsyncMock(return_value=f)
+            f.__aexit__ = AsyncMock(return_value=None)
+            return f
+
+        return fake_open
+
+    def test_ambiguous_agent_id_is_refused(self, client):
+        opened: list = []
+        with patch("aiofiles.open", side_effect=self._files(opened)):
+            with patch("pathlib.Path.exists", return_value=True):
+                response = client.patch(
+                    "/manager/v1/agents/scout/config",
+                    json={"environment": {"CIRIS_DB_URL": "new"}},
+                )
+        assert response.status_code == 400, response.text
+        assert not any("w" in mode for _, mode in opened)
+
+    def test_occurrence_edits_its_own_file_and_recreates_it(self, client):
+        opened: list = []
+        orchestrator = Mock()
+        orchestrator._recreate_agent_container = AsyncMock(return_value=True)
+        with patch("aiofiles.open", side_effect=self._files(opened)):
+            with patch("pathlib.Path.exists", return_value=True):
+                with patch(
+                    "ciris_manager.deployment.get_deployment_orchestrator",
+                    return_value=orchestrator,
+                ):
+                    response = client.patch(
+                        "/manager/v1/agents/scout/config?occurrence_id=002&server_id=scout2",
+                        json={"environment": {"CIRIS_DB_URL": "new"}},
+                    )
+        assert response.status_code == 200, response.text
+        written = [p for p, mode in opened if "w" in mode and not p.endswith(".bak")]
+        assert written == ["/opt/ciris/agents/scout/docker-compose-002.yml"]
+        orchestrator._recreate_agent_container.assert_awaited_once_with(
+            "scout", server_id="scout2", new_image=None, occurrence_id="002"
+        )
