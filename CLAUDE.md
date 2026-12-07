@@ -521,6 +521,15 @@ ssh -i ~/.ssh/ciris_deploy root@45.76.18.133
      cert separately so this cannot expire silently.
    - Monitor cert expiry, not certbot's exit code: `ciris-manager-client status endpoints`.
 
+   **The manager has a hostname of its own: `manager.ciris-services-1.ai`.** It is
+   set as `manager_hostname` on the `main` server in config.yml, and main's nginx
+   serves everything under `/manager/` on it and nothing else. It exists so the
+   manager API (the client, the CD notify endpoint) does not depend on the web
+   GUI's hostname. Its certificate is a separate lineage on the main host
+   (`/etc/letsencrypt/live/manager.ciris-services-1.ai/`, webroot, same renew
+   hook) and must exist before `manager_hostname` is configured: nginx refuses a
+   config that names a missing certificate, and the deploy keeps the old config.
+
 3. **Nginx reload in Docker** - Use `kill -HUP 1` not `nginx -s reload` because containers run with `daemon off;`
 
 4. **API startup takes ~4 minutes** - Due to remote Docker TLS connections, image cleanup, and ASGI lifespan
