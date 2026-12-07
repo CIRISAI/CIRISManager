@@ -330,6 +330,7 @@ def setup_config_parser(subparsers):
         "--env", action="append", help="Environment variable (KEY=VALUE)", metavar="KEY=VALUE"
     )
     update_parser.add_argument("--from-file", help="Load config from file")
+    add_multi_occurrence_args(update_parser)
 
     # config export
     export_parser = config_subparsers.add_parser("export", help="Export configuration to file")

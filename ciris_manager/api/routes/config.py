@@ -9,14 +9,14 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import aiofiles  # type: ignore
 import yaml
 from fastapi import APIRouter, Depends, HTTPException
 
 from ciris_manager.utils.compose_command import compose_cmd
-from .dependencies import get_manager, get_auth_dependency
+from .dependencies import get_manager, get_auth_dependency, resolve_agent
 
 logger = logging.getLogger(__name__)
 
@@ -109,18 +109,33 @@ async def get_agent_config(
 async def update_agent_config(
     agent_id: str,
     config_update: Dict[str, Any],
+    occurrence_id: Optional[str] = None,
+    server_id: Optional[str] = None,
     manager: Any = Depends(get_manager),
     user: dict = auth_dependency,
 ) -> Dict[str, str]:
-    """Update agent configuration by modifying docker-compose.yml."""
+    """Update agent configuration by modifying the instance's compose file.
+
+    Multi-occurrence agents share an agent_id across servers; pass
+    occurrence_id/server_id to pick one. Without them an ambiguous agent_id is
+    refused rather than editing one instance's file and recreating another.
+    """
     try:
         # Validate agent_id to prevent directory traversal
         if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9\-_]{0,63}$", agent_id):
             raise HTTPException(status_code=400, detail="Invalid agent ID format")
 
-        # Path to agent's docker-compose file
+        agent = resolve_agent(manager, agent_id, occurrence_id=occurrence_id, server_id=server_id)
+        agent_occurrence = getattr(agent, "occurrence_id", None)
+        if agent_occurrence == "default":
+            agent_occurrence = None
+
+        # Path to this instance's compose file (occurrences have their own)
         base_path = Path("/opt/ciris/agents")
-        compose_path = (base_path / agent_id / "docker-compose.yml").resolve()
+        compose_name = (
+            f"docker-compose-{agent_occurrence}.yml" if agent_occurrence else "docker-compose.yml"
+        )
+        compose_path = (base_path / agent_id / compose_name).resolve()
 
         # Ensure the resolved path is still within the agents directory
         if not str(compose_path).startswith(str(base_path)):
@@ -207,29 +222,24 @@ async def update_agent_config(
         should_restart = config_update.get("restart", True)
 
         if should_restart:
-            try:
-                agent = manager.agent_registry.get_agent(agent_id)
-            except Exception:
-                agent = None
+            agent_server = getattr(agent, "server_id", None) or "main"
 
-            if not agent:
-                raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
-
-            server_id = agent.server_id if hasattr(agent, "server_id") else "main"
-
-            if server_id != "main":
+            if agent_server != "main":
                 from ciris_manager.deployment import get_deployment_orchestrator
 
                 orchestrator = get_deployment_orchestrator()
                 success = await orchestrator._recreate_agent_container(
-                    agent_id, server_id=server_id, new_image=None
+                    agent_id,
+                    server_id=agent_server,
+                    new_image=None,
+                    occurrence_id=agent_occurrence,
                 )
                 if not success:
                     raise RuntimeError("Failed to recreate remote agent container")
             else:
                 agent_dir = Path("/opt/ciris/agents") / agent_id
                 proc = await asyncio.create_subprocess_exec(
-                    *compose_cmd("up", "-d"),
+                    *compose_cmd("-f", compose_name, "up", "-d"),
                     cwd=str(agent_dir),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -252,6 +262,8 @@ async def update_agent_config(
                 "message": "Configuration saved. Changes will be applied on next restart.",
             }
 
+    except HTTPException:
+        raise
     except subprocess.CalledProcessError as e:
         logger.error(f"Failed to recreate container: {e}")
         raise HTTPException(status_code=500, detail="Failed to apply configuration")
