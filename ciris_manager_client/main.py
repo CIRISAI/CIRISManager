@@ -272,6 +272,14 @@ def setup_agent_parser(subparsers):
         "--server-id",
         help="Server ID for multi-server agents (e.g., 'main', 'scout', 'scout2')",
     )
+    deploy_parser.add_argument(
+        "--accept-store-deletion",
+        action="store_true",
+        help=(
+            "Required to install a release that deletes the agent's existing store "
+            "(agent 3.0 on a 2.x agent). Nothing is migrated and a rollback cannot restore it."
+        ),
+    )
 
     # agent maintenance
     maintenance_parser = agent_subparsers.add_parser(

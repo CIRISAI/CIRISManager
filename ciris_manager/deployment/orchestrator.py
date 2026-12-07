@@ -2812,6 +2812,33 @@ class DeploymentOrchestrator:
         # Save state after updating counts
         self._save_state()
 
+    async def _store_deletion_refusal(
+        self, notification: UpdateNotification, agent: AgentInfo
+    ) -> Optional[str]:
+        """Why this update would wrongly delete the agent's store, or None."""
+        from ciris_manager.deployment import store_deletion
+
+        if not store_deletion.deletes_store(
+            agent.version, notification.version, notification.agent_image
+        ):
+            return None
+
+        all_agents: Optional[List[AgentInfo]] = None
+        if store_deletion.accepted(notification.metadata) and self.manager:
+            from ciris_manager.docker_discovery import DockerAgentDiscovery
+
+            try:
+                discovery = DockerAgentDiscovery(
+                    self.manager.agent_registry,
+                    docker_client_manager=self.manager.docker_client,
+                )
+                all_agents = await asyncio.to_thread(discovery.discover_agents)
+            except Exception as e:
+                logger.error(f"Could not list occurrences of {agent.agent_id}: {e}")
+        return store_deletion.refusal(
+            agent, notification.version, notification.agent_image, notification.metadata, all_agents
+        )
+
     async def _update_single_agent(
         self,
         deployment_id: str,
@@ -2833,6 +2860,16 @@ class DeploymentOrchestrator:
         from ciris_manager.audit import audit_deployment_action, audit_service_token_use
 
         logger.info(f"Starting update for agent {agent.agent_id} in deployment {deployment_id}")
+
+        # Every update of an agent passes through here, so this is where a
+        # release that deletes the agent's store is stopped (see store_deletion).
+        refused = await self._store_deletion_refusal(notification, agent)
+        if refused:
+            logger.warning(f"Refusing update of {agent.agent_id}: {refused}")
+            self._add_event(deployment_id, "store_deletion_refused", refused)
+            return AgentUpdateResponse(
+                agent_id=agent.agent_id, decision="reject", reason=refused, ready_at=None
+            )
 
         try:
             # peer_results tracking removed - using shutdown endpoint instead of update endpoint
@@ -3816,14 +3853,22 @@ class DeploymentOrchestrator:
                             f"Failed to regenerate compose for remote {agent_id}: {e}, using old env"
                         )
 
-                # Pull the new image first
-                logger.info(f"Pulling image {target_image} on remote server {server_id}...")
-                try:
-                    docker_client.images.pull(target_image)
-                    logger.info(f"Pulled image {target_image}")
-                except Exception as e:
-                    logger.warning(f"Failed to pull image: {e}, continuing anyway")
-                    # Don't fail if pull fails - the image might already be there
+                # Pull only when the caller asked for an image. A recreate that
+                # was not asked to change the image must not change it: the old
+                # container's image is on this host already, and pulling a moving
+                # tag such as `latest` here would install whatever it now names.
+                # After agent 3.0 that means deleting the agent's store on a
+                # config update (see deployment/store_deletion.py).
+                if new_image:
+                    logger.info(f"Pulling image {target_image} on remote server {server_id}...")
+                    try:
+                        docker_client.images.pull(target_image)
+                        logger.info(f"Pulled image {target_image}")
+                    except Exception as e:
+                        logger.warning(f"Failed to pull image: {e}, continuing anyway")
+                        # Don't fail if pull fails - the image might already be there
+                else:
+                    logger.info(f"Keeping image {target_image} as it is on server {server_id}")
 
                 # Create new container with updated image and environment
                 logger.info(f"Creating new container {container_name} on server {server_id}...")

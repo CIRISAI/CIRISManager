@@ -48,6 +48,11 @@ async def notify_update(
     CIRISManager evaluates and stages if needed (Wisdom-Based Deferral).
     """
     try:
+        # A CD notification cannot accept the deletion of an agent's store.
+        from ciris_manager.deployment import store_deletion
+
+        notification.metadata = store_deletion.without_acceptance(notification.metadata)
+
         # Validate repo authorization for the provided images
         source_repo = _user.get("source_repo", "legacy")
 
@@ -747,7 +752,8 @@ async def deploy_single_agent(
         "agent_image": "ghcr.io/cirisai/ciris-agent:v1.4.5",
         "message": "Testing new feature X",
         "strategy": "immediate",  # immediate recommended for single agent
-        "metadata": {...}
+        "metadata": {...},
+        "accept_store_deletion": false  # required for a release that deletes the store
     }
     """
     agent_id = request.get("agent_id")
@@ -787,6 +793,21 @@ async def deploy_single_agent(
     )
     if not target_agent:
         raise HTTPException(status_code=404, detail=f"Agent {agent_id} not found")
+
+    # A release that deletes the agent's store needs the operator's word, given
+    # in the request itself, and the agent's other occurrences stopped. Checked
+    # here so the answer comes before the image is pulled; the orchestrator
+    # checks again where the update happens.
+    from ciris_manager.deployment import store_deletion
+
+    metadata = {
+        **store_deletion.without_acceptance(metadata),
+        "single_agent_deployment": True,
+        store_deletion.ACCEPT_KEY: request.get("accept_store_deletion") is True,
+    }
+    refused = store_deletion.refusal(target_agent, None, agent_image, metadata, agents)
+    if refused:
+        raise HTTPException(status_code=409, detail=refused)
 
     # Create a targeted update notification
     notification = UpdateNotification(
