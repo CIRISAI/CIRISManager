@@ -28,6 +28,51 @@ NGINX_CRASH_LOOP_MAX_ROLLBACKS = 3
 NGINX_CONTAINER_START_TIMEOUT = 10  # seconds to wait for container to stabilize
 
 
+# The manager's own routes. The main server block and the manager hostname's
+# block (ServerConfig.manager_hostname) both serve exactly these.
+MANAGER_UI_LOCATION = """        # Manager UI static files (HTML, JS, CSS)
+        location /manager/ {
+            root /home/ciris/static;
+            try_files $uri $uri/index.html =404;
+
+            # Add appropriate headers
+            add_header X-Frame-Options "SAMEORIGIN";
+            add_header X-Content-Type-Options "nosniff";
+        }
+"""
+
+MANAGER_API_LOCATIONS = """        # Manager OAuth callback (for Google OAuth compatibility)
+        location /manager/oauth/callback {
+            proxy_pass http://manager/manager/oauth/callback;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+
+        # Alternative callback path (frontend compatibility)
+        location /manager/callback {
+            proxy_pass http://manager/manager/oauth/callback;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+
+        # Manager routes
+        location /manager/v1/ {
+            proxy_pass http://manager/manager/v1/;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+"""
+
+
 class NginxManager:
     """Manages nginx configuration using template generation."""
 
@@ -39,6 +84,7 @@ class NginxManager:
         use_ssl: bool = True,
         manager_address: str = "127.0.0.1:8888",
         web_client_origin: Optional[str] = None,
+        manager_hostname: Optional[str] = None,
     ):
         """
         Initialize nginx manager.
@@ -53,6 +99,8 @@ class NginxManager:
                      manager runs on a different server than nginx.
             web_client_origin: On an API-only host, the origin OAuth returns are
                      forwarded to (see ServerConfig.web_client_origin).
+            manager_hostname: A hostname of the manager's own, served by the main
+                     server's nginx beside `hostname` (see ServerConfig.manager_hostname).
         """
         self.config_dir = Path(config_dir)
         self.container_name = container_name
@@ -60,6 +108,7 @@ class NginxManager:
         self.use_ssl = use_ssl
         self.manager_address = manager_address
         self.web_client_origin = web_client_origin.rstrip("/") if web_client_origin else None
+        self.manager_hostname = manager_hostname
         self.config_path = self.config_dir / "nginx.conf"
         self.new_config_path = self.config_dir / "nginx.conf.new"
         self.backup_path = self.config_dir / "nginx.conf.backup"
@@ -492,7 +541,83 @@ class NginxManager:
         config = self._generate_base_config()
         config += self._generate_upstreams(agents)
         config += self._generate_server_block(agents)
+        config += self._generate_manager_server_block()
+        config += "}\n"  # closes http
         return config
+
+    def _generate_manager_server_block(self) -> str:
+        """
+        Server block for the manager's own hostname: everything under /manager/
+        and nothing else.
+
+        It exists so the manager API does not depend on the web GUI's hostname.
+        The certificate at /etc/letsencrypt/live/<manager_hostname>/ must exist
+        before this is configured: nginx refuses a config naming a missing
+        certificate, and the deploy then keeps the previous config.
+        """
+        if not self.manager_hostname or not self._is_main_server():
+            return ""
+
+        common = f"""        server_name {self.manager_hostname};
+
+        location /health {{
+            access_log off;
+            return 200 "healthy\\n";
+            add_header Content-Type text/plain;
+        }}
+"""
+        acme = """
+        # ACME HTTP-01 challenge, over plain HTTP (see the main server block).
+        location ^~ /.well-known/acme-challenge/ {
+            root /etc/letsencrypt/acme-webroot;
+            default_type "text/plain";
+            access_log off;
+        }
+"""
+        routes = (
+            "\n"
+            + MANAGER_UI_LOCATION
+            + "\n"
+            + MANAGER_API_LOCATIONS
+            + """
+        # Nothing else lives on this hostname.
+        location / {
+            return 404 "Manager API only\\n";
+        }
+    }
+
+"""
+        )
+
+        if not self.use_ssl:
+            return (
+                f"    # === MANAGER ({self.manager_hostname}) ===\n    server {{\n        listen 80;\n"
+                + common
+                + acme
+                + routes
+            )
+
+        return (
+            f"    # === MANAGER ({self.manager_hostname}) ===\n    server {{\n        listen 80;\n"
+            + common
+            + acme
+            + """
+        location / {
+            return 301 https://$server_name$request_uri;
+        }
+    }
+
+"""
+            + "    server {\n        listen 443 ssl http2;\n"
+            + common
+            + f"""
+        ssl_certificate /etc/letsencrypt/live/{self.manager_hostname}/fullchain.pem;
+        ssl_certificate_key /etc/letsencrypt/live/{self.manager_hostname}/privkey.pem;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_ciphers HIGH:!aNULL:!MD5;
+"""
+            + routes
+        )
 
     def _generate_base_config(self) -> str:
         """Generate base nginx configuration."""
@@ -579,7 +704,7 @@ http {
         return upstreams + "\n"
 
     def _generate_server_block(self, agents: List[AgentInfo]) -> str:
-        """Generate server block with routes (main-only or agent-only)."""
+        """Generate server block with routes (main-only or agent-only). Leaves http open."""
 
         is_main = self._is_main_server()
 
@@ -663,16 +788,9 @@ http {
         # Main server only: Manager UI, Jailbreaker, Agent GUI, CIRISLens
         if is_main:
             server += """
-        # Manager UI static files (HTML, JS, CSS)
-        location /manager/ {
-            root /home/ciris/static;
-            try_files $uri $uri/index.html =404;
-
-            # Add appropriate headers
-            add_header X-Frame-Options "SAMEORIGIN";
-            add_header X-Content-Type-Options "nosniff";
-        }
-
+"""
+            server += MANAGER_UI_LOCATION
+            server += """
         # Jailbreaker static files (HTML, JS, CSS)
         location /jailbreaker/ {
             root /home/ciris/static;
@@ -696,36 +814,9 @@ http {
             proxy_set_header X-Forwarded-Proto $scheme;
         }
 
-        # Manager OAuth callback (for Google OAuth compatibility)
-        location /manager/oauth/callback {
-            proxy_pass http://manager/manager/oauth/callback;
-            proxy_http_version 1.1;
-            proxy_set_header Host $host;
-            proxy_set_header X-Real-IP $remote_addr;
-            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto $scheme;
-        }
-
-        # Alternative callback path (frontend compatibility)
-        location /manager/callback {
-            proxy_pass http://manager/manager/oauth/callback;
-            proxy_http_version 1.1;
-            proxy_set_header Host $host;
-            proxy_set_header X-Real-IP $remote_addr;
-            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto $scheme;
-        }
-
-        # Manager routes
-        location /manager/v1/ {
-            proxy_pass http://manager/manager/v1/;
-            proxy_http_version 1.1;
-            proxy_set_header Host $host;
-            proxy_set_header X-Real-IP $remote_addr;
-            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto $scheme;
-        }
-
+"""
+            server += MANAGER_API_LOCATIONS
+            server += """
         # CIRISLens Grafana dashboards
         location = /lens {
             return 301 /lens/;
@@ -929,12 +1020,6 @@ http {
 """
 
         server += "    }\n"
-
-        # NOTE: Legacy eee.ciris.ai server block removed
-        # The new infrastructure uses Cloudflare for SSL termination
-        # and doesn't require the eee.ciris.ai domain configuration
-
-        server += "}\n"
         return server
 
     def deploy_remote_config(
