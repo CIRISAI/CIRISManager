@@ -346,6 +346,21 @@ CIRISManager handles all deployment orchestration through a clean API:
    In 2026-07 a scout agent stayed down for three weeks after a Vultr
    maintenance reboot because nothing was watching for this.
 
+   **A release that deletes an agent's store is never rolled out.** Agent 3.0
+   (ciris-server 0.6, persist v62) deletes a 2.x store at its first start; nothing
+   is migrated and a rollback cannot restore it. Occurrences of one agent share
+   one database, so the first to start 3.0 drops it under the others. The manager
+   therefore refuses to install version 3 or later (or an image with no version
+   tag, such as `latest`) on an agent that is on 2.x or did not report a version,
+   unless it is deployed by name with the operator's word and its other
+   occurrences are stopped:
+   ```bash
+   ciris-manager-client agent deploy <id> --version 3.0.0-stable --accept-store-deletion
+   ```
+   A staged or canary deployment skips such agents with the reason. A recreate
+   that was not asked to change the image (a config update) does not pull, so a
+   moving tag cannot install it either. See `deployment/store_deletion.py`.
+
 4. **Progress Tracking**:
    ```bash
    GET /manager/v1/updates/status
