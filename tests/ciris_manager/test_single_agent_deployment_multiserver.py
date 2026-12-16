@@ -63,11 +63,13 @@ class TestSingleAgentDeploymentMultiServer:
 
             # CRITICAL ASSERTION: Image was pulled on scout server
             scout_client = mock_manager.docker_client._clients["scout"]
-            scout_client.images.pull.assert_called_once_with("ghcr.io/cirisai/ciris-agent:1.5.1")
+            scout_client.api.pull.assert_called_once_with(
+                "ghcr.io/cirisai/ciris-agent", tag="1.5.1", stream=True, decode=True
+            )
 
             # CRITICAL ASSERTION: Image was NOT pulled on main server
             main_client = mock_manager.docker_client._clients["main"]
-            main_client.images.pull.assert_not_called()
+            main_client.api.pull.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_local_agent_pulls_image_on_main_server(self, orchestrator, mock_manager):
@@ -101,11 +103,13 @@ class TestSingleAgentDeploymentMultiServer:
 
             # Verify image was pulled on main server
             main_client = mock_manager.docker_client._clients["main"]
-            main_client.images.pull.assert_called_once_with("ghcr.io/cirisai/ciris-agent:1.5.1")
+            main_client.api.pull.assert_called_once_with(
+                "ghcr.io/cirisai/ciris-agent", tag="1.5.1", stream=True, decode=True
+            )
 
             # Verify scout server was NOT used
             scout_client = mock_manager.docker_client._clients["scout"]
-            scout_client.images.pull.assert_not_called()
+            scout_client.api.pull.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_image_pull_failure_returns_failed_status(self, orchestrator, mock_manager):
@@ -121,7 +125,7 @@ class TestSingleAgentDeploymentMultiServer:
 
         # Make image pull fail on scout2
         scout2_client = mock_manager.docker_client._clients["scout2"]
-        scout2_client.images.pull.side_effect = Exception("Network timeout")
+        scout2_client.api.pull.side_effect = Exception("Network timeout")
 
         with patch("ciris_manager.docker_discovery.DockerAgentDiscovery") as mock_discovery_class:
             mock_discovery = Mock()
@@ -139,7 +143,9 @@ class TestSingleAgentDeploymentMultiServer:
             )
 
             # Verify image pull was attempted on scout2
-            scout2_client.images.pull.assert_called_once_with("ghcr.io/cirisai/ciris-agent:1.5.1")
+            scout2_client.api.pull.assert_called_once_with(
+                "ghcr.io/cirisai/ciris-agent", tag="1.5.1", stream=True, decode=True
+            )
 
             # Verify deployment failed immediately
             assert status.status == "failed"
@@ -198,11 +204,13 @@ class TestSingleAgentDeploymentMultiServer:
 
             # Verify correct server was used
             scout_client = mock_manager.docker_client._clients["scout"]
-            scout_client.images.pull.assert_called_once_with("ghcr.io/cirisai/ciris-agent:1.5.1")
+            scout_client.api.pull.assert_called_once_with(
+                "ghcr.io/cirisai/ciris-agent", tag="1.5.1", stream=True, decode=True
+            )
 
             # Verify main was NOT used even though an agent with same ID exists there
             main_client = mock_manager.docker_client._clients["main"]
-            main_client.images.pull.assert_not_called()
+            main_client.api.pull.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_scout2_server_pulls_on_scout2(self, orchestrator, mock_manager):
@@ -236,14 +244,16 @@ class TestSingleAgentDeploymentMultiServer:
 
             # Verify scout2 client was used
             scout2_client = mock_manager.docker_client._clients["scout2"]
-            scout2_client.images.pull.assert_called_once_with("ghcr.io/cirisai/ciris-agent:1.5.1")
+            scout2_client.api.pull.assert_called_once_with(
+                "ghcr.io/cirisai/ciris-agent", tag="1.5.1", stream=True, decode=True
+            )
 
             # Verify other servers were not used
             main_client = mock_manager.docker_client._clients["main"]
-            main_client.images.pull.assert_not_called()
+            main_client.api.pull.assert_not_called()
 
             scout_client = mock_manager.docker_client._clients["scout"]
-            scout_client.images.pull.assert_not_called()
+            scout_client.api.pull.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_get_client_called_with_correct_server_id(self, orchestrator, mock_manager):

@@ -50,10 +50,10 @@ def _client(old=None, new=None, pull_id=NEW_ID, old_image_env=None):
     image = MagicMock()
     image.id = pull_id
     image.attrs = {"RepoDigests": [f"ghcr.io/cirisai/ciris-gui@{pull_id}"]}
-    client.images.pull.return_value = image
+    client.api.pull.return_value = iter([{"status": "Pull complete"}])
     old_image = MagicMock()
     old_image.attrs = {"Config": {"Env": old_image_env or []}}
-    client.images.get.return_value = old_image
+    client.images.get.side_effect = lambda ref: old_image if ref.startswith("sha256:") else image
 
     def get(name):
         if name == "ciris-gui" and old is not None:
@@ -88,7 +88,9 @@ async def test_check_uses_gui_server_and_detects_change(orchestrator):
 
     assert nginx_needs_update is True
     orchestrator.manager.docker_client.get_client.assert_called_with("main")
-    client.images.pull.assert_called_once_with(GUI_IMAGE)
+    client.api.pull.assert_called_once_with(
+        "ghcr.io/cirisai/ciris-gui", tag="latest", stream=True, decode=True
+    )
 
 
 @pytest.mark.asyncio
@@ -135,6 +137,7 @@ async def test_swap_preserves_config_and_drops_baked_env(orchestrator):
     assert kwargs["restart_policy"]["Name"] == "unless-stopped"
     assert kwargs["environment"] == ["OPERATOR_SET=1"]
     assert "healthcheck" not in kwargs
+    assert kwargs["log_config"]["Config"] == {"max-size": "10m", "max-file": "3"}
     old.stop.assert_called_once()
     old.rename.assert_called_once_with("ciris-gui-previous")
     old.remove.assert_called_once()
@@ -314,3 +317,48 @@ async def test_run_deployment_persists_release_of_current(tmp_path):
 
     assert o.current_deployment is None
     assert saved and saved[-1] is None
+
+
+# --- pulls must not hide failures -------------------------------------------
+# main's disk was full on 2026-11-28; docker-py's images.pull() swallowed the
+# "no space left on device" error and returned the old local :latest, so the
+# manager reported "GUI image unchanged" for a new release.
+
+
+def test_pull_image_raises_on_stream_error():
+    from ciris_manager.utils.docker_images import pull_image
+
+    client = MagicMock()
+    client.api.pull.return_value = iter(
+        [{"status": "Downloading"}, {"error": "write /var/lib/docker: no space left on device"}]
+    )
+    with pytest.raises(RuntimeError, match="no space left"):
+        pull_image(client, GUI_IMAGE)
+    client.images.get.assert_not_called()
+
+
+def test_pull_image_by_digest():
+    from ciris_manager.utils.docker_images import pull_image
+
+    client = MagicMock()
+    client.api.pull.return_value = iter([])
+    ref = "ghcr.io/cirisai/ciris-gui@sha256:" + "c" * 64
+    pull_image(client, ref)
+    client.api.pull.assert_called_once_with(
+        "ghcr.io/cirisai/ciris-gui", tag="sha256:" + "c" * 64, stream=True, decode=True
+    )
+    client.images.get.assert_called_once_with(ref)
+
+
+@pytest.mark.asyncio
+async def test_failed_pull_is_not_unchanged(orchestrator):
+    client = _client(old=_container(NEW_ID))
+    client.api.pull.side_effect = lambda *a, **k: iter([{"error": "no space left on device"}])
+    _use(orchestrator, client)
+    note = UpdateNotification(gui_image=GUI_IMAGE, message="gui")
+
+    _, nginx_needs_update = await orchestrator._check_agents_need_update(note, [])
+
+    assert nginx_needs_update is True
+    assert await orchestrator._update_gui_container(GUI_IMAGE) is False
+    client.containers.run.assert_not_called()
