@@ -1,8 +1,14 @@
 """
 Docker image cleanup service.
 
-Removes old Docker images to prevent disk space issues.
-Keeps N-2 versions or the oldest version currently in use by agents.
+Removes old Docker images to prevent disk space issues. Per repository it
+keeps every image a container uses (running or stopped), the newest
+`versions_to_keep` images, and any image with a "rollback" tag.
+
+Each instance works against one Docker daemon. Agents live on the agent
+servers, not the manager host, so pass that server's client: cleaning the
+manager host's own daemon (docker.from_env()) never freed anything where the
+images actually are (main's disk filled on 2026-11-28).
 """
 
 import asyncio
@@ -17,15 +23,20 @@ logger = logging.getLogger(__name__)
 class DockerImageCleanup:
     """Manages cleanup of old Docker images."""
 
-    def __init__(self, versions_to_keep: int = 2):
+    def __init__(self, versions_to_keep: int = 3, client: Optional[Any] = None):
         """
         Initialize Docker image cleanup service.
 
         Args:
-            versions_to_keep: Number of recent versions to keep (default: 2)
+            versions_to_keep: Number of recent images to keep per repository
+                (in-use images count toward it). Default 3: current, n-1, n-2.
+            client: Docker client of the server to clean. Defaults to the local
+                daemon, which on the manager host holds no agent images.
         """
         self.versions_to_keep = versions_to_keep
-        self.client = docker.from_env()
+        self.client = client if client is not None else docker.from_env()
+        # Tags removed (or, in a dry run, that would be) by the last run
+        self.removed_tags: List[str] = []
 
     def get_running_images(self) -> Set[str]:
         """
@@ -37,7 +48,9 @@ class DockerImageCleanup:
         running_images = set()
 
         try:
-            containers = self.client.containers.list()
+            # all=True: agents are restart: 'no', so a stopped agent's image is
+            # still the one it will start from.
+            containers = self.client.containers.list(all=True)
             for container in containers:
                 # Add both image ID and tags
                 if container.image:
@@ -110,7 +123,7 @@ class DockerImageCleanup:
         return sorted(images, key=get_created_time, reverse=True)
 
     def cleanup_repository_images(
-        self, repo_name: str, images: List, running_images: Set[str]
+        self, repo_name: str, images: List, running_images: Set[str], dry_run: bool = False
     ) -> int:
         """
         Clean up old images for a specific repository.
@@ -147,6 +160,11 @@ class DockerImageCleanup:
                 kept_versions += 1
                 continue
 
+            # Keep explicitly named rollback targets
+            if any("rollback" in tag for tag in image.tags):
+                logger.info(f"Keeping {image.tags} - rollback tag")
+                continue
+
             # Keep if within versions_to_keep limit
             if kept_versions < self.versions_to_keep:
                 logger.info(
@@ -155,23 +173,34 @@ class DockerImageCleanup:
                 kept_versions += 1
                 continue
 
-            # Remove old image
+            if dry_run:
+                logger.info(f"Would remove old image: {image.tags}")
+                self.removed_tags.extend(image.tags)
+                removed_count += 1
+                continue
+
+            # Remove old image. No force: if Docker still sees a reference,
+            # leave the image alone rather than pull it out from under it.
             try:
                 logger.info(f"Removing old image: {image.tags}")
-                self.client.images.remove(image.id, force=True)
+                self.client.images.remove(image.id)
+                self.removed_tags.extend(image.tags)
                 removed_count += 1
             except Exception as e:
                 logger.error(f"Failed to remove image {image.tags}: {e}")
 
         return removed_count
 
-    async def cleanup_images(self, target_repos: Optional[List[str]] = None) -> Dict[str, int]:
+    async def cleanup_images(
+        self, target_repos: Optional[List[str]] = None, dry_run: bool = False
+    ) -> Dict[str, int]:
         """
         Clean up old Docker images.
 
         Args:
             target_repos: Optional list of repository names to clean up.
                          If None, cleans up common CIRIS repos.
+            dry_run: Report what would be removed without removing anything.
 
         Returns:
             Dictionary mapping repository names to number of images removed
@@ -184,7 +213,8 @@ class DockerImageCleanup:
                 "ciris-gui",
             ]
 
-        logger.info(f"Starting Docker image cleanup for repos: {target_repos}")
+        logger.info(f"Starting Docker image cleanup for repos: {target_repos} (dry_run={dry_run})")
+        self.removed_tags = []
 
         try:
             # Get images currently in use
@@ -205,13 +235,17 @@ class DockerImageCleanup:
                 if repo in grouped_images:
                     images = grouped_images[repo]
                     logger.info(f"Processing {repo}: {len(images)} images")
-                    removed = self.cleanup_repository_images(repo, images, running_images)
+                    removed = self.cleanup_repository_images(
+                        repo, images, running_images, dry_run=dry_run
+                    )
                     cleanup_results[repo] = removed
                 else:
                     logger.info(f"No images found for repository: {repo}")
                     cleanup_results[repo] = 0
 
             # Also clean up dangling images
+            if dry_run:
+                return cleanup_results
             try:
                 dangling = self.client.images.prune(filters={"dangling": True})
                 if dangling and dangling.get("ImagesDeleted"):

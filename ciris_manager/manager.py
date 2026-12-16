@@ -11,7 +11,7 @@ import os
 import signal
 import secrets
 from pathlib import Path
-from typing import Optional, Dict, Any, TYPE_CHECKING
+from typing import Optional, Dict, Any, List, TYPE_CHECKING
 
 if TYPE_CHECKING:
     import docker.models.containers
@@ -181,8 +181,8 @@ class CIRISManager:
             docker_client_manager=self.docker_client,
         )
 
-        # Initialize Docker image cleanup service
-        self.image_cleanup = DockerImageCleanup(versions_to_keep=2)
+        # Docker image cleanup keeps current, n-1, n-2 per repository on each server
+        self.image_cleanup_versions_to_keep = 3
 
         # Scan existing agents on startup
         self._scan_existing_agents()
@@ -1834,8 +1834,8 @@ class CIRISManager:
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
 
-        # Start periodic Docker image cleanup (runs every 24 hours)
-        task = asyncio.create_task(self.image_cleanup.run_periodic_cleanup(interval_hours=24))
+        # Start periodic Docker image cleanup on every server (runs every 24 hours)
+        task = asyncio.create_task(self._run_periodic_image_cleanup(interval_hours=24))
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
 
@@ -2418,18 +2418,60 @@ echo "✓ Emergency permission fix completed"
 
             logger.info(f"Successfully set admin password for {sanitize_agent_id(agent_id)}")
 
+    async def cleanup_images_on_servers(
+        self, server_ids: Optional[List[str]] = None, dry_run: bool = False
+    ) -> Dict[str, Dict[str, Any]]:
+        """Remove old Docker images on each agent server through its Docker API.
+
+        Returns per server: removed_count, removed_tags (or the tags a dry run
+        would remove), and error if the server could not be cleaned.
+        """
+        if server_ids is None:
+            server_ids = self.docker_client.list_servers()
+
+        results: Dict[str, Dict[str, Any]] = {}
+        for server_id in server_ids:
+            try:
+                client = self.docker_client.get_client(server_id)
+                cleanup = DockerImageCleanup(
+                    versions_to_keep=self.image_cleanup_versions_to_keep, client=client
+                )
+                # The cleanup makes blocking Docker API calls to a remote host;
+                # keep them off the event loop.
+                counts = await asyncio.to_thread(
+                    asyncio.run, cleanup.cleanup_images(dry_run=dry_run)
+                )
+                results[server_id] = {
+                    "removed_count": sum(counts.values()),
+                    "removed_tags": cleanup.removed_tags,
+                    "dry_run": dry_run,
+                }
+                logger.info(
+                    f"Image cleanup on {server_id}: "
+                    f"{'would remove' if dry_run else 'removed'} {cleanup.removed_tags}"
+                )
+            except Exception as e:
+                logger.error(f"Image cleanup on {server_id} failed: {e}")
+                results[server_id] = {"removed_count": 0, "removed_tags": [], "error": str(e)}
+        return results
+
+    async def _run_periodic_image_cleanup(self, interval_hours: int = 24) -> None:
+        """Clean old images on every server once per interval."""
+        while True:
+            await asyncio.sleep(interval_hours * 3600)
+            try:
+                await self.cleanup_images_on_servers()
+            except Exception as e:
+                logger.error(f"Periodic image cleanup failed: {e}")
+
     async def _run_initial_cleanup(self) -> None:
         """Run initial Docker image cleanup on startup."""
         try:
             logger.info("Running initial Docker image cleanup")
-            results = await self.image_cleanup.cleanup_images()
-
-            total_removed = sum(results.values())
+            results = await self.cleanup_images_on_servers()
+            total_removed = sum(r.get("removed_count", 0) for r in results.values())
             if total_removed > 0:
                 logger.info(f"Initial cleanup removed {total_removed} old images")
-                for repo, count in results.items():
-                    if count > 0:
-                        logger.info(f"  {repo}: removed {count} images")
             else:
                 logger.info("No old images to clean up")
 

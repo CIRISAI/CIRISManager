@@ -315,13 +315,12 @@ class ContainerOperations:
 
         This removes dangling images and old versions to free disk space.
         """
-        if not self.manager or not hasattr(self.manager, "image_cleanup"):
+        if not self.manager or not hasattr(self.manager, "cleanup_images_on_servers"):
             logger.debug("No image cleanup manager available")
             return
 
         try:
-            # Trigger cleanup on the image cleanup manager
-            await self.manager.image_cleanup.cleanup_all_servers()
+            await self.manager.cleanup_images_on_servers()
             logger.info("Triggered image cleanup on all servers")
         except Exception as e:
             logger.warning(f"Failed to trigger image cleanup: {e}")

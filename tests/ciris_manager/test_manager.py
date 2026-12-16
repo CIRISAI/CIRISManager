@@ -534,7 +534,7 @@ class TestCIRISManager:
                 with patch.object(manager.watchdog, "start", new_callable=AsyncMock):
                     with patch.object(manager.watchdog, "stop", new_callable=AsyncMock):
                         with patch.object(
-                            manager.image_cleanup, "run_periodic_cleanup", new_callable=AsyncMock
+                            manager, "_run_periodic_image_cleanup", new_callable=AsyncMock
                         ):
                             # Start
                             await manager.start()

@@ -469,7 +469,7 @@ class TestManagerCoverage:
             with patch.object(manager, "container_management_loop", new_callable=AsyncMock):
                 with patch.object(manager.watchdog, "start", new_callable=AsyncMock):
                     with patch.object(
-                        manager.image_cleanup, "run_periodic_cleanup", new_callable=AsyncMock
+                        manager, "_run_periodic_image_cleanup", new_callable=AsyncMock
                     ):
                         await manager.start()
 
@@ -505,9 +505,7 @@ class TestManagerCoverage:
                     with patch.object(manager.watchdog, "start", new_callable=AsyncMock):
                         with patch.object(manager.watchdog, "stop", new_callable=AsyncMock):
                             with patch.object(
-                                manager.image_cleanup,
-                                "run_periodic_cleanup",
-                                new_callable=AsyncMock,
+                                manager, "_run_periodic_image_cleanup", new_callable=AsyncMock
                             ):
                                 # Start run task
                                 run_task = asyncio.create_task(manager.run())
