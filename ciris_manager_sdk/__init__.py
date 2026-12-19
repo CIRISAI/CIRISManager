@@ -370,6 +370,45 @@ class CIRISManagerClient:
         )
         return response.json()
 
+    def shutdown_agent(
+        self,
+        agent_id: str,
+        reason: Optional[str] = None,
+        occurrence_id: Optional[str] = None,
+        server_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Ask an agent to shut itself down cleanly, through the manager.
+
+        Unlike stop_agent, the container is not killed after a timeout, so the
+        agent can finish its work and close its database.
+
+        Args:
+            agent_id: Agent identifier
+            reason: Reason passed to the agent
+            occurrence_id: Optional occurrence ID for multi-instance agents
+            server_id: Optional server ID for multi-server agents
+
+        Returns:
+            Result dict. Only status "success" means the agent took the request.
+        """
+        self._validate_agent_id(agent_id)
+        safe_id = quote(agent_id, safe="")
+
+        params = {}
+        if occurrence_id:
+            params["occurrence_id"] = occurrence_id
+        if server_id:
+            params["server_id"] = server_id
+
+        response = self._request(
+            "POST",
+            f"/manager/v1/agents/{safe_id}/shutdown",
+            json={"reason": reason} if reason else {},
+            params=params if params else None,
+        )
+        return response.json()
+
     def restart_agent(
         self,
         agent_id: str,
