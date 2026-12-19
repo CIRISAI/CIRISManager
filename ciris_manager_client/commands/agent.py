@@ -467,7 +467,7 @@ class AgentCommands:
 
         Args:
             ctx: Command context
-            args: Parsed arguments (agent_id, message)
+            args: Parsed arguments (agent_id, message, occurrence_id, server_id)
 
         Returns:
             Exit code
@@ -479,48 +479,22 @@ class AgentCommands:
             if not ctx.quiet:
                 print(f"Sending shutdown request to agent '{agent_id}'...")
 
-            # Get agent info to construct API endpoint
-            agent = ctx.client.get_agent(agent_id)
-            port = agent.get("api_port")
+            result = ctx.client.shutdown_agent(
+                agent_id,
+                reason=message or None,
+                occurrence_id=getattr(args, "occurrence_id", None),
+                server_id=getattr(args, "server_id", None),
+            )
 
-            if not port:
+            # The manager answers 200 even when the agent refused the request or
+            # could not be reached; only "success" means the agent took it.
+            if result.get("status") != "success":
                 print(
-                    f"Error: Agent '{agent_id}' does not have an API port assigned",
+                    f"Agent '{agent_id}' did not take the shutdown request: "
+                    f"{result.get('message', result.get('status'))}",
                     file=sys.stderr,
                 )
                 return EXIT_ERROR
-
-            # Make direct request to agent's shutdown endpoint
-            # Note: The SDK doesn't have a shutdown method, so we construct the request manually
-            base_url = ctx.client.base_url
-            url = f"{base_url}/api/{agent_id}/v1/system/shutdown"
-
-            import requests
-
-            headers = {}
-            if ctx.client.token:
-                headers["Authorization"] = f"Bearer {ctx.client.token}"
-
-            payload = {}
-            if message:
-                payload["message"] = message
-
-            response = requests.post(url, json=payload, headers=headers)
-
-            if response.status_code == 401:
-                raise AuthenticationError("Authentication failed")
-            elif response.status_code == 404:
-                print(f"Agent '{agent_id}' not found", file=sys.stderr)
-                return EXIT_NOT_FOUND
-            elif response.status_code >= 400:
-                try:
-                    error_data = response.json()
-                    error_msg = error_data.get("detail", f"API error: {response.status_code}")
-                except Exception:
-                    error_msg = f"API error: {response.status_code}"
-                raise APIError(error_msg, response.status_code)
-
-            result = response.json()
 
             if not ctx.quiet:
                 print(f"Shutdown request sent to agent '{agent_id}'")
@@ -535,6 +509,9 @@ class AgentCommands:
             print(f"Authentication error: {e}", file=sys.stderr)
             return EXIT_AUTH_ERROR
         except APIError as e:
+            if e.status_code == 404:
+                print(f"Agent '{args.agent_id}' not found", file=sys.stderr)
+                return EXIT_NOT_FOUND
             print(f"API error: {e}", file=sys.stderr)
             return EXIT_API_ERROR
         except Exception as e:
