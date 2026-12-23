@@ -839,6 +839,15 @@ async def start_agent(
 
         client = manager.docker_client.get_client(discovered_agent.server_id)
 
+        # Compose acts on THIS host's Docker daemon, so it is only right for an
+        # agent on this host. The manager keeps a copy of every agent's compose
+        # file, so the file being here says nothing about where the agent runs:
+        # on 2026-12-23 starting datum (server "main", a remote host) created a
+        # second ciris-datum on the manager host and left the real one down.
+        server_is_local = manager.docker_client.get_server_config(
+            discovered_agent.server_id
+        ).is_local
+
         try:
             container = client.containers.get(container_name)
 
@@ -850,66 +859,35 @@ async def start_agent(
                     "container": container_name,
                 }
 
-            expected_image = "ghcr.io/cirisai/ciris-agent:latest"
-            container_image = ""
-            if container.image and container.image.tags:
-                container_image = container.image.tags[0]
-
-            if container_image != expected_image or (
-                registry_agent and registry_agent.compose_file
-            ):
-                logger.info(
-                    f"Container image changed from {container_image} to {expected_image}, recreating container"
+            compose_path = (
+                Path(registry_agent.compose_file)
+                if server_is_local and registry_agent and registry_agent.compose_file
+                else None
+            )
+            if compose_path is not None and compose_path.exists():
+                logger.info(f"Recreating {container_name} from {compose_path}")
+                result = await asyncio.create_subprocess_exec(
+                    *compose_cmd("-f", str(compose_path), "up", "-d", "--pull", "always"),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
                 )
+                stdout, stderr = await result.communicate()
 
-                if registry_agent and registry_agent.compose_file:
-                    compose_path = Path(registry_agent.compose_file)
-                    if compose_path.exists():
-                        result = await asyncio.create_subprocess_exec(
-                            *compose_cmd("-f", str(compose_path), "up", "-d", "--pull", "always"),
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE,
-                        )
-                        stdout, stderr = await result.communicate()
+                if result.returncode != 0:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Failed to recreate agent: {stderr.decode()}",
+                    )
+                logger.info(f"Agent {agent_id} recreated with new image by {user['email']}")
+                return {
+                    "status": "success",
+                    "agent_id": agent_id,
+                    "message": f"Agent {agent_id} is starting with updated image",
+                    "container": container_name,
+                }
 
-                        if result.returncode == 0:
-                            logger.info(
-                                f"Agent {agent_id} recreated with new image by {user['email']}"
-                            )
-                            return {
-                                "status": "success",
-                                "agent_id": agent_id,
-                                "message": f"Agent {agent_id} is starting with updated image",
-                                "container": container_name,
-                            }
-                        else:
-                            raise HTTPException(
-                                status_code=500,
-                                detail=f"Failed to recreate agent: {stderr.decode()}",
-                            )
-                    else:
-                        # The compose file lives on the AGENT's host, not the
-                        # manager's, so for every remote agent this path does not
-                        # exist locally. Previously there was no `else` here and
-                        # control fell through to the success return below, so
-                        # `POST /agents/{id}/start` answered 200 "is starting"
-                        # without touching the container - which is how the
-                        # scout2 agent stayed down for four weeks while the API
-                        # reported every recovery attempt as successful.
-                        # The container already exists with the right image, so
-                        # starting it over the remote Docker API is correct.
-                        logger.info(
-                            "Compose file %s is not present on the manager host; agent %s runs on "
-                            "server %s. Starting the existing container via the remote Docker API.",
-                            compose_path,
-                            agent_id,
-                            discovered_agent.server_id,
-                        )
-                        container.start()
-                else:
-                    container.start()
-            else:
-                container.start()
+            # The container exists: start that one, on the host it lives on.
+            container.start()
 
             logger.info(f"Agent {agent_id} started by {user['email']}")
 
@@ -930,7 +908,7 @@ async def start_agent(
                     "message": f"Agent {agent_id} is starting",
                 }
             except docker.errors.NotFound:
-                if registry_agent and registry_agent.compose_file:
+                if server_is_local and registry_agent and registry_agent.compose_file:
                     compose_path = Path(registry_agent.compose_file)
                     if compose_path.exists():
                         result = await asyncio.create_subprocess_exec(

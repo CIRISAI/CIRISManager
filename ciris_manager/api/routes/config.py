@@ -224,7 +224,9 @@ async def update_agent_config(
         if should_restart:
             agent_server = getattr(agent, "server_id", None) or "main"
 
-            if agent_server != "main":
+            # "main" is a name, not a place: it is a remote host whenever the
+            # manager runs on its own server.
+            if not manager.docker_client.get_server_config(agent_server).is_local:
                 from ciris_manager.deployment import get_deployment_orchestrator
 
                 orchestrator = get_deployment_orchestrator()
