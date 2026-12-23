@@ -330,6 +330,11 @@ def setup_config_parser(subparsers):
         "--env", action="append", help="Environment variable (KEY=VALUE)", metavar="KEY=VALUE"
     )
     update_parser.add_argument("--from-file", help="Load config from file")
+    update_parser.add_argument(
+        "--no-restart",
+        action="store_true",
+        help="Save only; leave the container alone until the next deploy",
+    )
     add_multi_occurrence_args(update_parser)
 
     # config export

@@ -15,7 +15,9 @@ returned HTTP 200 "Agent is starting" and did nothing at all:
 """
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
+import docker
 import pytest
 from fastapi import HTTPException
 
@@ -85,3 +87,74 @@ class TestResolveUniqueAgent:
         with pytest.raises(HTTPException) as exc:
             _resolve_unique_agent([SCOUT1, SCOUT2], "scout-remote-test-dahrb9", server_id="scout99")
         assert exc.value.status_code == 404
+
+
+class TestStartActsOnTheAgentsOwnHost:
+    """2026-12-23: starting datum ran compose on the manager host.
+
+    Datum's server is called "main", but it is a remote host. The manager keeps
+    a copy of its compose file, so "the file exists here" was taken for "the
+    agent lives here": a second ciris-datum was created on the manager host and
+    the real one stayed down, while the API answered "is starting".
+    """
+
+    @staticmethod
+    def _manager(tmp_path, is_local):
+        compose = tmp_path / "docker-compose.yml"
+        compose.write_text("services: {}\n")
+        manager = Mock()
+        manager.agent_registry.get_agent = Mock(
+            return_value=SimpleNamespace(compose_file=str(compose))
+        )
+        manager.docker_client.get_server_config = Mock(
+            return_value=SimpleNamespace(is_local=is_local)
+        )
+        return manager
+
+    @staticmethod
+    async def _start(manager):
+        from ciris_manager.api.routes.agents import start_agent
+
+        proc = Mock(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+        with patch("ciris_manager.docker_discovery.DockerAgentDiscovery") as discovery:
+            discovery.return_value.discover_agents.return_value = [DATUM]
+            with patch(
+                "ciris_manager.api.routes.agents.compose_cmd", return_value=["docker", "compose"]
+            ):
+                with patch("asyncio.create_subprocess_exec", return_value=proc) as compose:
+                    try:
+                        result = await start_agent(
+                            "datum", manager=manager, user={"email": "t@example.com"}
+                        )
+                    except HTTPException as e:
+                        result = e
+        return result, compose
+
+    @pytest.mark.asyncio
+    async def test_remote_agent_is_started_there_and_compose_never_runs(self, tmp_path):
+        manager = self._manager(tmp_path, is_local=False)
+        container = manager.docker_client.get_client.return_value.containers.get.return_value
+        container.status = "exited"
+        result, compose = await self._start(manager)
+        assert result["status"] == "success"
+        container.start.assert_called_once_with()
+        compose.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_remote_agent_without_a_container_is_an_error_not_a_local_compose(self, tmp_path):
+        manager = self._manager(tmp_path, is_local=False)
+        containers = manager.docker_client.get_client.return_value.containers
+        containers.get.side_effect = docker.errors.NotFound("gone")
+        result, compose = await self._start(manager)
+        assert isinstance(result, HTTPException)
+        compose.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_local_agent_still_uses_its_compose_file(self, tmp_path):
+        manager = self._manager(tmp_path, is_local=True)
+        container = manager.docker_client.get_client.return_value.containers.get.return_value
+        container.status = "exited"
+        result, compose = await self._start(manager)
+        assert result["status"] == "success"
+        compose.assert_called_once()
+        container.start.assert_not_called()

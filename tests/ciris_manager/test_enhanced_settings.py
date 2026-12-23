@@ -569,6 +569,8 @@ class TestConfigUpdateOccurrence:
 
         default, second = instances
         manager = Mock()
+        # The manager runs on its own server: every agent host is remote.
+        manager.docker_client.get_server_config = Mock(return_value=Mock(is_local=False))
         manager.agent_registry = Mock()
         manager.agent_registry.get_agents_by_agent_id = Mock(return_value=[default, second])
         manager.agent_registry.get_agent = Mock(
@@ -629,4 +631,28 @@ class TestConfigUpdateOccurrence:
         assert written == ["/opt/ciris/agents/scout/docker-compose-002.yml"]
         orchestrator._recreate_agent_container.assert_awaited_once_with(
             "scout", server_id="scout2", new_image=None, occurrence_id="002"
+        )
+
+    def test_main_on_a_remote_host_is_recreated_there_not_with_local_compose(
+        self, client, instances
+    ):
+        """Server "main" is a remote host when the manager runs on its own server."""
+        instances[0].server_id = "main"
+        orchestrator = Mock()
+        orchestrator._recreate_agent_container = AsyncMock(return_value=True)
+        with patch("aiofiles.open", side_effect=self._files([])):
+            with patch("pathlib.Path.exists", return_value=True):
+                with patch(
+                    "ciris_manager.deployment.get_deployment_orchestrator",
+                    return_value=orchestrator,
+                ):
+                    with patch("asyncio.create_subprocess_exec") as compose:
+                        response = client.patch(
+                            "/manager/v1/agents/scout/config?server_id=main",
+                            json={"environment": {"CIRIS_TEMPLATE": "datum"}},
+                        )
+        assert response.status_code == 200, response.text
+        compose.assert_not_called()
+        orchestrator._recreate_agent_container.assert_awaited_once_with(
+            "scout", server_id="main", new_image=None, occurrence_id=None
         )

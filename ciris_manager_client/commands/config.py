@@ -246,7 +246,8 @@ class ConfigCommands:
                         print(f"  {key}={value}", file=sys.stderr)
 
             # Update via API
-            update_data = {"environment": environment, "restart": True}
+            restart = not getattr(args, "no_restart", False)
+            update_data = {"environment": environment, "restart": restart}
             result = ctx.client.update_agent_config(
                 agent_id,
                 update_data,
@@ -261,6 +262,8 @@ class ConfigCommands:
                 print(json.dumps(result, indent=2))
             else:
                 print(f"Status: {result.get('status', 'updated')}")
+                if not restart:
+                    print("Saved. The container was not touched; the next deploy applies it.")
 
             return EXIT_SUCCESS
 
