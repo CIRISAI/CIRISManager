@@ -3611,8 +3611,8 @@ class DeploymentOrchestrator:
             agent_id: ID of the agent to recreate
             server_id: Server where the agent is hosted (default: "main")
             new_image: New Docker image to use (if None, uses existing image)
-            fresh_data: Mount a new, empty volume at /app/data; the old one is
-                kept, unmounted (see store_deletion.with_fresh_data)
+            fresh_data: Mount new, empty folders at /app/data and /app/identity;
+                the old ones are kept, unmounted (see store_deletion.with_fresh_data)
 
         Returns:
             True if successful, False otherwise
@@ -3730,13 +3730,28 @@ class DeploymentOrchestrator:
                     }
                     logger.info(f"Captured configuration from container {container_name}")
 
-                    # Asked before anything is stopped: a refusal (ValueError)
-                    # must leave the running agent alone.
+                    # Decided and prepared before anything is stopped: a refusal
+                    # (an exception) must leave the running agent alone.
+                    new_identity = ""
                     stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
                     if fresh_data:
-                        with_fresh_data(
-                            old_config["volumes"], old_config["environment"], container_name, stamp
+                        from ciris_manager.identity_volume import (
+                            identity_host_dir,
+                            prepare_identity_dir,
                         )
+
+                        base = identity_host_dir(old_config["volumes"], agent_id)
+                        if base is None:
+                            raise ValueError(f"no place on the host for {agent_id}'s new identity")
+                        new_identity = f"{base}-{stamp}"
+                        with_fresh_data(
+                            old_config["volumes"],
+                            old_config["environment"],
+                            container_name,
+                            stamp,
+                            new_identity,
+                        )
+                        prepare_identity_dir(docker_client, old_container.image.id, new_identity)
 
                     # Stop and remove the old container
                     old_container.stop(timeout=CONTAINER_STOP_GRACE_SECONDS)
@@ -3747,11 +3762,15 @@ class DeploymentOrchestrator:
                         return False
                     if fresh_data:
                         logger.info(
-                            f"{container_name} gets an empty /app/data; its old binds were "
+                            f"{container_name} gets an empty /app/data and /app/identity; its old binds were "
                             f"{old_config['volumes']} and are left as they are"
                         )
                         old_config["volumes"] = with_fresh_data(
-                            old_config["volumes"], old_config["environment"], container_name, stamp
+                            old_config["volumes"],
+                            old_config["environment"],
+                            container_name,
+                            stamp,
+                            new_identity,
                         )
                     old_container.remove()
                     logger.info(f"Removed container {container_name}")

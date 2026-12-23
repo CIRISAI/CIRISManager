@@ -754,7 +754,7 @@ async def deploy_single_agent(
         "strategy": "immediate",  # immediate recommended for single agent
         "metadata": {...},
         "accept_store_deletion": false,  # required for a release that deletes the store
-        "fresh_data": false  # start it on a new, empty /app/data; the old one is kept
+        "fresh_data": false  # start it with empty /app/data and /app/identity; the old ones are kept
     }
     """
     agent_id = request.get("agent_id")

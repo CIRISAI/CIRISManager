@@ -284,8 +284,8 @@ def setup_agent_parser(subparsers):
         "--fresh-data",
         action="store_true",
         help=(
-            "Start the new release on an empty /app/data volume and leave the old one "
-            "unmounted. A 2.x agent needs this to be claimable on 3.x. "
+            "Start the new release with empty /app/data and /app/identity folders and leave "
+            "the old ones unmounted. A 2.x agent needs this to be claimable on 3.1.1. "
             "Goes with --accept-store-deletion."
         ),
     )

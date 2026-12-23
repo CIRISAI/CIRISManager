@@ -357,8 +357,8 @@ CIRISManager handles all deployment orchestration through a clean API:
    ```bash
    ciris-manager-client agent deploy <id> --version 3.0.0-stable --accept-store-deletion --fresh-data
    ```
-   `--fresh-data` starts it on a new, empty `/app/data` volume and only unmounts
-   the old one. A 2.x SQLite agent needs it: on its old data folder 3.1.1 keeps
+   `--fresh-data` starts it with new, empty `/app/data` and `/app/identity`
+   folders and only unmounts the old ones. A 2.x SQLite agent needs it: on its old data folder 3.1.1 keeps
    the old accounts, offers no claim PIN and never runs. It is refused for an
    agent whose store is in Postgres.
    A staged or canary deployment skips such agents with the reason. A recreate

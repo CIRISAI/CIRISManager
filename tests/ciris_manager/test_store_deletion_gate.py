@@ -313,21 +313,25 @@ class TestFreshData:
     ]
     ENV = ["DATABASE_URL=sqlite:////app/data/ciris_engine.db"]
 
-    def test_only_the_data_mount_changes(self):
-        got = store_deletion.with_fresh_data(self.BINDS, self.ENV, "ciris-datum", "20261223")
-        assert got[1] == "ciris-datum-data-20261223:/app/data:rw"
-        assert got[:1] + got[2:] == self.BINDS[:1] + self.BINDS[2:]
+    def test_only_data_and_identity_change(self):
+        got = store_deletion.with_fresh_data(self.BINDS, self.ENV, "ciris-datum", "1", "/new/id")
+        assert got == [
+            "datum_datum_config:/app/config:rw",
+            "ciris-datum-data-1:/app/data:rw",
+            "datum_datum_data_archive:/app/data_archive:rw",
+            "/new/id:/app/identity",
+        ]
 
     @pytest.mark.parametrize("key", ["DATABASE_URL", "CIRIS_DB_URL"])
     def test_a_postgres_agent_is_refused(self, key):
         with pytest.raises(ValueError, match="Postgres"):
             store_deletion.with_fresh_data(
-                self.BINDS, [f"{key}=postgresql://u:p@db/ciris"], "c", "1"
+                self.BINDS, [f"{key}=postgresql://u:p@db/ciris"], "c", "1", "/new/id"
             )
 
     def test_no_data_mount_is_refused(self):
         with pytest.raises(ValueError, match="/app/data"):
-            store_deletion.with_fresh_data(["a:/app/data_archive"], self.ENV, "c", "1")
+            store_deletion.with_fresh_data(["a:/app/data_archive"], self.ENV, "c", "1", "/i")
 
     def test_it_needs_the_acceptance_and_cannot_come_from_outside(self):
         assert store_deletion.fresh_data({**ACCEPTED, "fresh_data": True})
@@ -335,7 +339,7 @@ class TestFreshData:
         assert not store_deletion.fresh_data({**ACCEPTED, "fresh_data": "true"})
         assert store_deletion.without_acceptance({"fresh_data": True, "x": 1}) == {"x": 1}
 
-    async def _recreate(self, tmp_path, env):
+    async def _recreate(self, tmp_path, env, prepare=None):
         from ciris_manager.deployment import DeploymentOrchestrator
 
         container = Mock()
@@ -360,7 +364,11 @@ class TestFreshData:
         orchestrator.manager = manager
         orchestrator.agent_registry = manager.agent_registry
         orchestrator._sync_compose_to_remote_server = AsyncMock()
-        with patch("ciris_manager.deployment.orchestrator.asyncio.sleep", AsyncMock()):
+        self.prepare = prepare or Mock()
+        with (
+            patch("ciris_manager.deployment.orchestrator.asyncio.sleep", AsyncMock()),
+            patch("ciris_manager.identity_volume.prepare_identity_dir", self.prepare),
+        ):
             ok = await orchestrator._recreate_agent_container(
                 "datum", "main", IMAGE_3, fresh_data=True
             )
@@ -374,7 +382,11 @@ class TestFreshData:
         assert [v for v in volumes if v.split(":")[1] == "/app/data"][0].startswith(
             "ciris-datum-data-"
         )
-        assert "/opt/ciris/agents/datum/identity:/app/identity" in volumes
+        new_identity = self.prepare.call_args.args[2]
+        assert new_identity.startswith("/opt/ciris/agents/datum/identity-")
+        assert [v for v in volumes if v.split(":")[1] == "/app/identity"] == [
+            f"{new_identity}:/app/identity"
+        ]
         container.remove.assert_called_once_with()
         docker_client.volumes.get.assert_not_called()
         docker_client.volumes.prune.assert_not_called()
@@ -387,4 +399,13 @@ class TestFreshData:
         assert ok is False
         container.stop.assert_not_called()
         container.remove.assert_not_called()
+        docker_client.containers.create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_identity_folder_leaves_the_running_container_alone(self, tmp_path):
+        ok, container, docker_client = await self._recreate(
+            tmp_path, self.ENV, prepare=Mock(side_effect=RuntimeError("disk full"))
+        )
+        assert ok is False
+        container.stop.assert_not_called()
         docker_client.containers.create.assert_not_called()

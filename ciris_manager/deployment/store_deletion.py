@@ -26,6 +26,7 @@ ACCEPT_KEY = "accept_store_deletion"
 FRESH_DATA_KEY = "fresh_data"
 
 DATA_PATH = "/app/data"
+IDENTITY_PATH = "/app/identity"
 
 _VERSION = re.compile(r"^v?(\d+)\.\d+")
 
@@ -87,20 +88,26 @@ def without_acceptance(metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def fresh_data(metadata: Optional[Dict[str, Any]]) -> bool:
-    """Whether the operator asked for an empty data folder with this upgrade."""
+    """Whether the operator asked for empty data and identity folders with this upgrade."""
     return accepted(metadata) and (metadata or {}).get(FRESH_DATA_KEY) is True
 
 
 def with_fresh_data(
-    binds: Optional[Iterable[str]], env: Iterable[str], container_name: str, stamp: str
+    binds: Optional[Iterable[str]],
+    env: Iterable[str],
+    container_name: str,
+    stamp: str,
+    identity_dir: str,
 ) -> List[str]:
     """
-    The container's binds with a new, empty named volume at /app/data.
+    The container's binds with a new, empty named volume at /app/data and
+    `identity_dir`, an empty directory on the agent's host, at /app/identity.
 
     Agent 3.x started on a 2.x data folder deletes the store but keeps the old
     accounts. The old ROOT then closes the claim, no claim PIN is written, and
-    the agent never runs (rehearsed 2026-12-23 on a copy of datum). The old
-    volume or directory is only unmounted: nothing in it is touched.
+    the agent never runs (rehearsed 2026-12-23 on a copy of datum). The agent
+    team advises against keeping the node keys too: under a new owner a kept key
+    has read as unowned. What was mounted is only unmounted, never touched.
 
     Raises ValueError when a new folder would not give the agent an empty store.
     """
@@ -115,11 +122,13 @@ def with_fresh_data(
         if len(parts) >= 2 and parts[1] == DATA_PATH:
             result.append(f"{container_name}-data-{stamp}:{DATA_PATH}:rw")
             replaced = True
+        elif len(parts) >= 2 and parts[1] == IDENTITY_PATH:
+            continue
         else:
             result.append(bind)
     if not replaced:
         raise ValueError(f"{container_name} has nothing mounted at {DATA_PATH}")
-    return result
+    return result + [f"{identity_dir}:{IDENTITY_PATH}"]
 
 
 def running_siblings(agent: Any, agents: Iterable[Any]) -> List[str]:
