@@ -753,7 +753,8 @@ async def deploy_single_agent(
         "message": "Testing new feature X",
         "strategy": "immediate",  # immediate recommended for single agent
         "metadata": {...},
-        "accept_store_deletion": false  # required for a release that deletes the store
+        "accept_store_deletion": false,  # required for a release that deletes the store
+        "fresh_data": false  # start it on a new, empty /app/data; the old one is kept
     }
     """
     agent_id = request.get("agent_id")
@@ -804,7 +805,12 @@ async def deploy_single_agent(
         **store_deletion.without_acceptance(metadata),
         "single_agent_deployment": True,
         store_deletion.ACCEPT_KEY: request.get("accept_store_deletion") is True,
+        store_deletion.FRESH_DATA_KEY: request.get("fresh_data") is True,
     }
+    if request.get("fresh_data") and not store_deletion.fresh_data(metadata):
+        raise HTTPException(
+            status_code=400, detail="--fresh-data also needs --accept-store-deletion"
+        )
     refused = store_deletion.refusal(target_agent, None, agent_image, metadata, agents)
     if refused:
         raise HTTPException(status_code=409, detail=refused)

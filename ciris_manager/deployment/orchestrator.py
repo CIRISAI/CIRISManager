@@ -43,6 +43,7 @@ from ciris_manager.deployment.helpers import (
 )
 from ciris_manager.deployment.state import DeploymentState, add_event
 from ciris_manager.deployment.containers import ContainerOperations
+from ciris_manager.deployment.store_deletion import fresh_data as wants_fresh_data, with_fresh_data
 
 logger = logging.getLogger(__name__)
 
@@ -919,6 +920,7 @@ class DeploymentOrchestrator:
         server_id: Optional[str],
         image: Optional[str],
         occurrence_id: Optional[str] = None,
+        fresh_data: bool = False,
     ) -> bool:
         """Recreate a container without letting a cancellation abandon it.
 
@@ -931,7 +933,13 @@ class DeploymentOrchestrator:
         completion before the cancellation is allowed to continue.
         """
         task = asyncio.ensure_future(
-            self._recreate_agent_container(agent_id, server_id, image, occurrence_id=occurrence_id)
+            self._recreate_agent_container(
+                agent_id,
+                server_id,
+                image,
+                occurrence_id=occurrence_id,
+                fresh_data=fresh_data,
+            )
         )
         try:
             return bool(await asyncio.shield(task))
@@ -2958,6 +2966,7 @@ class DeploymentOrchestrator:
                         agent.server_id,
                         notification.agent_image,
                         occurrence_id=agent.occurrence_id,
+                        fresh_data=wants_fresh_data(notification.metadata),
                     )
 
                     if recreated:
@@ -3105,6 +3114,7 @@ class DeploymentOrchestrator:
                             agent.server_id,
                             notification.agent_image,
                             occurrence_id=agent.occurrence_id,
+                            fresh_data=wants_fresh_data(notification.metadata),
                         )
 
                         if recreated:
@@ -3241,6 +3251,7 @@ class DeploymentOrchestrator:
                     agent.server_id,
                     notification.agent_image,
                     occurrence_id=agent.occurrence_id,
+                    fresh_data=wants_fresh_data(notification.metadata),
                 )
 
                 if recreated:
@@ -3392,7 +3403,12 @@ class DeploymentOrchestrator:
                             else None
                         )
                         recreated = await self._recreate_agent_container(
-                            agent_id, server_id=server_id, new_image=new_image
+                            agent_id,
+                            server_id=server_id,
+                            new_image=new_image,
+                            fresh_data=wants_fresh_data(
+                                notification.metadata if notification else None
+                            ),
                         )
 
                         if recreated:
@@ -3586,6 +3602,7 @@ class DeploymentOrchestrator:
         server_id: Optional[str] = "main",
         new_image: Optional[str] = None,
         occurrence_id: Optional[str] = None,
+        fresh_data: bool = False,
     ) -> bool:
         """
         Recreate an agent container using Docker API.
@@ -3594,6 +3611,8 @@ class DeploymentOrchestrator:
             agent_id: ID of the agent to recreate
             server_id: Server where the agent is hosted (default: "main")
             new_image: New Docker image to use (if None, uses existing image)
+            fresh_data: Mount a new, empty volume at /app/data; the old one is
+                kept, unmounted (see store_deletion.with_fresh_data)
 
         Returns:
             True if successful, False otherwise
@@ -3668,6 +3687,10 @@ class DeploymentOrchestrator:
                     # If we can't get config, assume not local for safety
                     is_local_server = False
 
+            if fresh_data and is_local_server:
+                logger.error(f"--fresh-data is only supported for remote agents, not {agent_id}")
+                return False
+
             # For remote servers (including "main" when manager is on separate host), use Docker API
             if not is_local_server:
                 # Get Docker client for remote server via manager
@@ -3707,6 +3730,14 @@ class DeploymentOrchestrator:
                     }
                     logger.info(f"Captured configuration from container {container_name}")
 
+                    # Asked before anything is stopped: a refusal (ValueError)
+                    # must leave the running agent alone.
+                    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+                    if fresh_data:
+                        with_fresh_data(
+                            old_config["volumes"], old_config["environment"], container_name, stamp
+                        )
+
                     # Stop and remove the old container
                     old_container.stop(timeout=CONTAINER_STOP_GRACE_SECONDS)
                     logger.info(f"Stopped container {container_name}")
@@ -3714,6 +3745,14 @@ class DeploymentOrchestrator:
                         docker_client, old_container, old_config, container_name, agent_id
                     ):
                         return False
+                    if fresh_data:
+                        logger.info(
+                            f"{container_name} gets an empty /app/data; its old binds were "
+                            f"{old_config['volumes']} and are left as they are"
+                        )
+                        old_config["volumes"] = with_fresh_data(
+                            old_config["volumes"], old_config["environment"], container_name, stamp
+                        )
                     old_container.remove()
                     logger.info(f"Removed container {container_name}")
                 except docker.errors.NotFound:

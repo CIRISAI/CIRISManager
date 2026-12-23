@@ -647,6 +647,7 @@ class AgentCommands:
                 occurrence_id=occurrence_id,
                 server_id=server_id,
                 accept_store_deletion=getattr(args, "accept_store_deletion", False),
+                fresh_data=getattr(args, "fresh_data", False),
             )
 
             if not ctx.quiet:

@@ -218,7 +218,7 @@ class TestRoutes:
         app.include_router(deployment.router)
         app.dependency_overrides[get_manager] = lambda: manager
         app.dependency_overrides[get_deployment_orchestrator] = lambda: self.orchestrator
-        for route in app.routes:
+        for route in deployment.router.routes:
             for dep in getattr(getattr(route, "dependant", None), "dependencies", []):
                 if dep.call not in (get_manager, get_deployment_orchestrator):
                     app.dependency_overrides[dep.call] = lambda: {
@@ -246,6 +246,10 @@ class TestRoutes:
     def test_the_flag_in_metadata_does_not_count(self, client):
         response = self._deploy(client, metadata=dict(ACCEPTED))
         assert response.status_code == 409
+        self.orchestrator.start_single_agent_deployment.assert_not_called()
+
+    def test_fresh_data_alone_is_refused(self, client):
+        assert self._deploy(client, fresh_data=True).status_code == 400
         self.orchestrator.start_single_agent_deployment.assert_not_called()
 
     def test_refused_while_a_sibling_runs(self, client):
@@ -298,3 +302,89 @@ def test_a_recreate_without_a_new_image_does_not_pull():
     assert "else:" not in between
     assert between.count("\n") <= 3
     assert src.count("docker_client.images.pull(") == 1
+
+
+class TestFreshData:
+    BINDS = [
+        "datum_datum_config:/app/config:rw",
+        "datum_datum_data:/app/data:rw",
+        "datum_datum_data_archive:/app/data_archive:rw",
+        "/opt/ciris/agents/datum/identity:/app/identity",
+    ]
+    ENV = ["DATABASE_URL=sqlite:////app/data/ciris_engine.db"]
+
+    def test_only_the_data_mount_changes(self):
+        got = store_deletion.with_fresh_data(self.BINDS, self.ENV, "ciris-datum", "20261223")
+        assert got[1] == "ciris-datum-data-20261223:/app/data:rw"
+        assert got[:1] + got[2:] == self.BINDS[:1] + self.BINDS[2:]
+
+    @pytest.mark.parametrize("key", ["DATABASE_URL", "CIRIS_DB_URL"])
+    def test_a_postgres_agent_is_refused(self, key):
+        with pytest.raises(ValueError, match="Postgres"):
+            store_deletion.with_fresh_data(
+                self.BINDS, [f"{key}=postgresql://u:p@db/ciris"], "c", "1"
+            )
+
+    def test_no_data_mount_is_refused(self):
+        with pytest.raises(ValueError, match="/app/data"):
+            store_deletion.with_fresh_data(["a:/app/data_archive"], self.ENV, "c", "1")
+
+    def test_it_needs_the_acceptance_and_cannot_come_from_outside(self):
+        assert store_deletion.fresh_data({**ACCEPTED, "fresh_data": True})
+        assert not store_deletion.fresh_data({"fresh_data": True})
+        assert not store_deletion.fresh_data({**ACCEPTED, "fresh_data": "true"})
+        assert store_deletion.without_acceptance({"fresh_data": True, "x": 1}) == {"x": 1}
+
+    async def _recreate(self, tmp_path, env):
+        from ciris_manager.deployment import DeploymentOrchestrator
+
+        container = Mock()
+        container.name = "ciris-datum"
+        container.status = "running"
+        container.image.tags = ["ghcr.io/cirisai/ciris-agent:2.18.0-stable"]
+        container.attrs = {
+            "Config": {"Env": ["CIRIS_AGENT_ID=datum", *env], "Labels": {}},
+            "HostConfig": {"Binds": list(self.BINDS), "PortBindings": {}, "RestartPolicy": {}},
+            "NetworkSettings": {"Networks": {"n": {}}},
+        }
+        docker_client = Mock()
+        docker_client.containers.get.return_value = container
+        docker_client.containers.create.return_value.status = "running"
+        manager = Mock()
+        manager.docker_client.get_client.return_value = docker_client
+        manager.docker_client.get_server_config.return_value = Mock(is_local=False)
+        manager.agent_registry.get_agent.return_value = Mock(do_not_autostart=False)
+        manager.regenerate_agent_compose = AsyncMock(side_effect=RuntimeError("no compose"))
+        with patch.object(DeploymentOrchestrator, "__init__", return_value=None):
+            orchestrator = DeploymentOrchestrator()
+        orchestrator.manager = manager
+        orchestrator.agent_registry = manager.agent_registry
+        orchestrator._sync_compose_to_remote_server = AsyncMock()
+        with patch("ciris_manager.deployment.orchestrator.asyncio.sleep", AsyncMock()):
+            ok = await orchestrator._recreate_agent_container(
+                "datum", "main", IMAGE_3, fresh_data=True
+            )
+        return ok, container, docker_client
+
+    @pytest.mark.asyncio
+    async def test_the_new_container_gets_it_and_no_volume_is_removed(self, tmp_path):
+        ok, container, docker_client = await self._recreate(tmp_path, self.ENV)
+        assert ok is True
+        volumes = docker_client.containers.create.call_args.kwargs["volumes"]
+        assert [v for v in volumes if v.split(":")[1] == "/app/data"][0].startswith(
+            "ciris-datum-data-"
+        )
+        assert "/opt/ciris/agents/datum/identity:/app/identity" in volumes
+        container.remove.assert_called_once_with()
+        docker_client.volumes.get.assert_not_called()
+        docker_client.volumes.prune.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_leaves_the_running_container_alone(self, tmp_path):
+        ok, container, docker_client = await self._recreate(
+            tmp_path, ["DATABASE_URL=postgresql://u:p@db/ciris"]
+        )
+        assert ok is False
+        container.stop.assert_not_called()
+        container.remove.assert_not_called()
+        docker_client.containers.create.assert_not_called()

@@ -280,6 +280,15 @@ def setup_agent_parser(subparsers):
             "(agent 3.0 on a 2.x agent). Nothing is migrated and a rollback cannot restore it."
         ),
     )
+    deploy_parser.add_argument(
+        "--fresh-data",
+        action="store_true",
+        help=(
+            "Start the new release on an empty /app/data volume and leave the old one "
+            "unmounted. A 2.x agent needs this to be claimable on 3.x. "
+            "Goes with --accept-store-deletion."
+        ),
+    )
 
     # agent maintenance
     maintenance_parser = agent_subparsers.add_parser(

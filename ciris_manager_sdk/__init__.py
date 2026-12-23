@@ -541,6 +541,7 @@ class CIRISManagerClient:
         occurrence_id: Optional[str] = None,
         server_id: Optional[str] = None,
         accept_store_deletion: bool = False,
+        fresh_data: bool = False,
     ) -> Dict[str, Any]:
         """
         Deploy a specific version to a single agent.
@@ -559,6 +560,8 @@ class CIRISManagerClient:
             accept_store_deletion: Required when the release deletes the agent's
                 existing store (agent 3.0 on a 2.x agent). The manager refuses
                 the deployment without it.
+            fresh_data: Start the release on a new, empty /app/data volume. The
+                old volume is unmounted and kept. Needs accept_store_deletion.
 
         Returns:
             Deployment response with deployment_id and status
@@ -578,6 +581,8 @@ class CIRISManagerClient:
             payload["server_id"] = server_id
         if accept_store_deletion:
             payload["accept_store_deletion"] = True
+        if fresh_data:
+            payload["fresh_data"] = True
 
         response = self._request("POST", "/manager/v1/updates/deploy-single", json=payload)
         return response.json()

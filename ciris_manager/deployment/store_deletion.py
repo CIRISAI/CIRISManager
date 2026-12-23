@@ -22,6 +22,11 @@ STORE_DELETING_MAJOR = 3
 #: --accept-store-deletion. Stripped from every other source of metadata.
 ACCEPT_KEY = "accept_store_deletion"
 
+#: Set by the same route for --fresh-data; it means nothing without ACCEPT_KEY.
+FRESH_DATA_KEY = "fresh_data"
+
+DATA_PATH = "/app/data"
+
 _VERSION = re.compile(r"^v?(\d+)\.\d+")
 
 
@@ -78,7 +83,43 @@ def accepted(metadata: Optional[Dict[str, Any]]) -> bool:
 
 def without_acceptance(metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Metadata from outside the manager (CD, a request body) cannot carry the acceptance."""
-    return {k: v for k, v in (metadata or {}).items() if k != ACCEPT_KEY}
+    return {k: v for k, v in (metadata or {}).items() if k not in (ACCEPT_KEY, FRESH_DATA_KEY)}
+
+
+def fresh_data(metadata: Optional[Dict[str, Any]]) -> bool:
+    """Whether the operator asked for an empty data folder with this upgrade."""
+    return accepted(metadata) and (metadata or {}).get(FRESH_DATA_KEY) is True
+
+
+def with_fresh_data(
+    binds: Optional[Iterable[str]], env: Iterable[str], container_name: str, stamp: str
+) -> List[str]:
+    """
+    The container's binds with a new, empty named volume at /app/data.
+
+    Agent 3.x started on a 2.x data folder deletes the store but keeps the old
+    accounts. The old ROOT then closes the claim, no claim PIN is written, and
+    the agent never runs (rehearsed 2026-12-23 on a copy of datum). The old
+    volume or directory is only unmounted: nothing in it is touched.
+
+    Raises ValueError when a new folder would not give the agent an empty store.
+    """
+    for entry in env:
+        key, _, value = entry.partition("=")
+        if key.endswith(("DATABASE_URL", "DB_URL")) and value.startswith("postgres"):
+            raise ValueError(f"{container_name} keeps its store in Postgres, not in {DATA_PATH}")
+    result = []
+    replaced = False
+    for bind in binds or []:
+        parts = bind.split(":")
+        if len(parts) >= 2 and parts[1] == DATA_PATH:
+            result.append(f"{container_name}-data-{stamp}:{DATA_PATH}:rw")
+            replaced = True
+        else:
+            result.append(bind)
+    if not replaced:
+        raise ValueError(f"{container_name} has nothing mounted at {DATA_PATH}")
+    return result
 
 
 def running_siblings(agent: Any, agents: Iterable[Any]) -> List[str]:
