@@ -38,6 +38,7 @@ class TestShutdownMessage:
             api_port=8080,
             container_name="ciris-test-agent",
             deployment_group="general",
+            version="3.0.0",  # no version to read in the target: see store_deletion
         )
 
         deployment_id = "23a69b03-f44a-4026-8ce9-910b57bdb759"
@@ -123,6 +124,7 @@ class TestShutdownMessage:
             api_port=8080,
             container_name="ciris-test-agent",
             deployment_group="general",
+            version="3.0.0",  # no version to read in the target: see store_deletion
         )
 
         deployment_id = "xyz-789"

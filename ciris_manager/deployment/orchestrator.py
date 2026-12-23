@@ -43,6 +43,7 @@ from ciris_manager.deployment.helpers import (
 )
 from ciris_manager.deployment.state import DeploymentState, add_event
 from ciris_manager.deployment.containers import ContainerOperations
+from ciris_manager.deployment.store_deletion import fresh_data as wants_fresh_data, with_fresh_data
 
 logger = logging.getLogger(__name__)
 
@@ -919,6 +920,7 @@ class DeploymentOrchestrator:
         server_id: Optional[str],
         image: Optional[str],
         occurrence_id: Optional[str] = None,
+        fresh_data: bool = False,
     ) -> bool:
         """Recreate a container without letting a cancellation abandon it.
 
@@ -931,7 +933,13 @@ class DeploymentOrchestrator:
         completion before the cancellation is allowed to continue.
         """
         task = asyncio.ensure_future(
-            self._recreate_agent_container(agent_id, server_id, image, occurrence_id=occurrence_id)
+            self._recreate_agent_container(
+                agent_id,
+                server_id,
+                image,
+                occurrence_id=occurrence_id,
+                fresh_data=fresh_data,
+            )
         )
         try:
             return bool(await asyncio.shield(task))
@@ -2812,6 +2820,33 @@ class DeploymentOrchestrator:
         # Save state after updating counts
         self._save_state()
 
+    async def _store_deletion_refusal(
+        self, notification: UpdateNotification, agent: AgentInfo
+    ) -> Optional[str]:
+        """Why this update would wrongly delete the agent's store, or None."""
+        from ciris_manager.deployment import store_deletion
+
+        if not store_deletion.deletes_store(
+            agent.version, notification.version, notification.agent_image
+        ):
+            return None
+
+        all_agents: Optional[List[AgentInfo]] = None
+        if store_deletion.accepted(notification.metadata) and self.manager:
+            from ciris_manager.docker_discovery import DockerAgentDiscovery
+
+            try:
+                discovery = DockerAgentDiscovery(
+                    self.manager.agent_registry,
+                    docker_client_manager=self.manager.docker_client,
+                )
+                all_agents = await asyncio.to_thread(discovery.discover_agents)
+            except Exception as e:
+                logger.error(f"Could not list occurrences of {agent.agent_id}: {e}")
+        return store_deletion.refusal(
+            agent, notification.version, notification.agent_image, notification.metadata, all_agents
+        )
+
     async def _update_single_agent(
         self,
         deployment_id: str,
@@ -2833,6 +2868,16 @@ class DeploymentOrchestrator:
         from ciris_manager.audit import audit_deployment_action, audit_service_token_use
 
         logger.info(f"Starting update for agent {agent.agent_id} in deployment {deployment_id}")
+
+        # Every update of an agent passes through here, so this is where a
+        # release that deletes the agent's store is stopped (see store_deletion).
+        refused = await self._store_deletion_refusal(notification, agent)
+        if refused:
+            logger.warning(f"Refusing update of {agent.agent_id}: {refused}")
+            self._add_event(deployment_id, "store_deletion_refused", refused)
+            return AgentUpdateResponse(
+                agent_id=agent.agent_id, decision="reject", reason=refused, ready_at=None
+            )
 
         try:
             # peer_results tracking removed - using shutdown endpoint instead of update endpoint
@@ -2921,6 +2966,7 @@ class DeploymentOrchestrator:
                         agent.server_id,
                         notification.agent_image,
                         occurrence_id=agent.occurrence_id,
+                        fresh_data=wants_fresh_data(notification.metadata),
                     )
 
                     if recreated:
@@ -3068,6 +3114,7 @@ class DeploymentOrchestrator:
                             agent.server_id,
                             notification.agent_image,
                             occurrence_id=agent.occurrence_id,
+                            fresh_data=wants_fresh_data(notification.metadata),
                         )
 
                         if recreated:
@@ -3204,6 +3251,7 @@ class DeploymentOrchestrator:
                     agent.server_id,
                     notification.agent_image,
                     occurrence_id=agent.occurrence_id,
+                    fresh_data=wants_fresh_data(notification.metadata),
                 )
 
                 if recreated:
@@ -3355,7 +3403,12 @@ class DeploymentOrchestrator:
                             else None
                         )
                         recreated = await self._recreate_agent_container(
-                            agent_id, server_id=server_id, new_image=new_image
+                            agent_id,
+                            server_id=server_id,
+                            new_image=new_image,
+                            fresh_data=wants_fresh_data(
+                                notification.metadata if notification else None
+                            ),
                         )
 
                         if recreated:
@@ -3549,6 +3602,7 @@ class DeploymentOrchestrator:
         server_id: Optional[str] = "main",
         new_image: Optional[str] = None,
         occurrence_id: Optional[str] = None,
+        fresh_data: bool = False,
     ) -> bool:
         """
         Recreate an agent container using Docker API.
@@ -3557,6 +3611,8 @@ class DeploymentOrchestrator:
             agent_id: ID of the agent to recreate
             server_id: Server where the agent is hosted (default: "main")
             new_image: New Docker image to use (if None, uses existing image)
+            fresh_data: Mount new, empty folders at /app/data and /app/identity;
+                the old ones are kept, unmounted (see store_deletion.with_fresh_data)
 
         Returns:
             True if successful, False otherwise
@@ -3631,6 +3687,10 @@ class DeploymentOrchestrator:
                     # If we can't get config, assume not local for safety
                     is_local_server = False
 
+            if fresh_data and is_local_server:
+                logger.error(f"--fresh-data is only supported for remote agents, not {agent_id}")
+                return False
+
             # For remote servers (including "main" when manager is on separate host), use Docker API
             if not is_local_server:
                 # Get Docker client for remote server via manager
@@ -3670,6 +3730,29 @@ class DeploymentOrchestrator:
                     }
                     logger.info(f"Captured configuration from container {container_name}")
 
+                    # Decided and prepared before anything is stopped: a refusal
+                    # (an exception) must leave the running agent alone.
+                    new_identity = ""
+                    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+                    if fresh_data:
+                        from ciris_manager.identity_volume import (
+                            identity_host_dir,
+                            prepare_identity_dir,
+                        )
+
+                        base = identity_host_dir(old_config["volumes"], agent_id)
+                        if base is None:
+                            raise ValueError(f"no place on the host for {agent_id}'s new identity")
+                        new_identity = f"{base}-{stamp}"
+                        with_fresh_data(
+                            old_config["volumes"],
+                            old_config["environment"],
+                            container_name,
+                            stamp,
+                            new_identity,
+                        )
+                        prepare_identity_dir(docker_client, old_container.image.id, new_identity)
+
                     # Stop and remove the old container
                     old_container.stop(timeout=CONTAINER_STOP_GRACE_SECONDS)
                     logger.info(f"Stopped container {container_name}")
@@ -3677,6 +3760,18 @@ class DeploymentOrchestrator:
                         docker_client, old_container, old_config, container_name, agent_id
                     ):
                         return False
+                    if fresh_data:
+                        logger.info(
+                            f"{container_name} gets an empty /app/data and /app/identity; its old binds were "
+                            f"{old_config['volumes']} and are left as they are"
+                        )
+                        old_config["volumes"] = with_fresh_data(
+                            old_config["volumes"],
+                            old_config["environment"],
+                            container_name,
+                            stamp,
+                            new_identity,
+                        )
                     old_container.remove()
                     logger.info(f"Removed container {container_name}")
                 except docker.errors.NotFound:
@@ -3816,14 +3911,22 @@ class DeploymentOrchestrator:
                             f"Failed to regenerate compose for remote {agent_id}: {e}, using old env"
                         )
 
-                # Pull the new image first
-                logger.info(f"Pulling image {target_image} on remote server {server_id}...")
-                try:
-                    docker_client.images.pull(target_image)
-                    logger.info(f"Pulled image {target_image}")
-                except Exception as e:
-                    logger.warning(f"Failed to pull image: {e}, continuing anyway")
-                    # Don't fail if pull fails - the image might already be there
+                # Pull only when the caller asked for an image. A recreate that
+                # was not asked to change the image must not change it: the old
+                # container's image is on this host already, and pulling a moving
+                # tag such as `latest` here would install whatever it now names.
+                # After agent 3.0 that means deleting the agent's store on a
+                # config update (see deployment/store_deletion.py).
+                if new_image:
+                    logger.info(f"Pulling image {target_image} on remote server {server_id}...")
+                    try:
+                        docker_client.images.pull(target_image)
+                        logger.info(f"Pulled image {target_image}")
+                    except Exception as e:
+                        logger.warning(f"Failed to pull image: {e}, continuing anyway")
+                        # Don't fail if pull fails - the image might already be there
+                else:
+                    logger.info(f"Keeping image {target_image} as it is on server {server_id}")
 
                 # Create new container with updated image and environment
                 logger.info(f"Creating new container {container_name} on server {server_id}...")

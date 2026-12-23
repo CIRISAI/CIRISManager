@@ -689,6 +689,7 @@ class TestDeploymentOrchestrator:
                     "main",
                     "ghcr.io/cirisai/ciris-agent:v2.0",
                     occurrence_id=None,
+                    fresh_data=False,
                 )
 
                 assert response.agent_id == "test-agent"
