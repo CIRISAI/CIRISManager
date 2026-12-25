@@ -264,8 +264,19 @@ class TestJailbreakerIntegration:
             )
 
     @pytest.mark.asyncio
-    async def test_cleanup_endpoint(self, client):
-        """Test the cleanup endpoint."""
+    async def test_cleanup_endpoint_needs_login(self, client):
+        """The admin cleanup endpoint refuses a caller with no login."""
+        response = client.post("/jailbreaker/cleanup")
+
+        # 401 with login configured, 503 without: never 200
+        assert response.status_code in (401, 503)
+
+    @pytest.mark.asyncio
+    async def test_cleanup_endpoint(self, app, client):
+        """Test the cleanup endpoint with a logged-in caller."""
+        from ciris_manager.api.routes.dependencies import _get_auth_dependency_runtime
+
+        app.dependency_overrides[_get_auth_dependency_runtime] = lambda: {"email": "a@ciris.ai"}
         response = client.post("/jailbreaker/cleanup")
 
         assert response.status_code == 200

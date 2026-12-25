@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from .models import Deployment
 from ciris_manager.api.auth import get_current_user_dependency as get_current_user
+from ciris_manager.api.routes.dependencies import deployment_auth
 from ciris_manager.manager_core import get_manager
 from ciris_manager.deployment import get_deployment_orchestrator
 from ciris_manager.models import UpdateNotification
@@ -48,10 +49,12 @@ class TargetDeploymentRequest(BaseModel):
 
 
 @router.post("/webhook")
-async def github_webhook(payload: WebhookPayload) -> Dict[str, Any]:
+async def github_webhook(
+    payload: WebhookPayload, _cd: Dict[str, str] = Depends(deployment_auth)
+) -> Dict[str, Any]:
     """
     GitHub Actions webhook for CD integration.
-    No auth required - webhook has its own validation.
+    Needs a deployment token, like POST /manager/v1/updates/notify.
     """
     orchestrator = get_deployment_orchestrator()
 

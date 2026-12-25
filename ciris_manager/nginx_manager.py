@@ -39,6 +39,8 @@ class NginxManager:
         use_ssl: bool = True,
         manager_address: str = "127.0.0.1:8888",
         web_client_origin: Optional[str] = None,
+        server_id: Optional[str] = None,
+        snippet_dir: Optional[str] = None,
     ):
         """
         Initialize nginx manager.
@@ -53,6 +55,8 @@ class NginxManager:
                      manager runs on a different server than nginx.
             web_client_origin: On an API-only host, the origin OAuth returns are
                      forwarded to (see ServerConfig.web_client_origin).
+            server_id: The server this config is for; names its snippet files.
+            snippet_dir: Directory of operator-kept sections (NginxConfig.snippet_dir).
         """
         self.config_dir = Path(config_dir)
         self.container_name = container_name
@@ -60,6 +64,8 @@ class NginxManager:
         self.use_ssl = use_ssl
         self.manager_address = manager_address
         self.web_client_origin = web_client_origin.rstrip("/") if web_client_origin else None
+        self.server_id = server_id
+        self.snippet_dir = Path(snippet_dir) if snippet_dir else None
         self.config_path = self.config_dir / "nginx.conf"
         self.new_config_path = self.config_dir / "nginx.conf.new"
         self.backup_path = self.config_dir / "nginx.conf.backup"
@@ -490,9 +496,27 @@ class NginxManager:
             Complete nginx.conf content
         """
         config = self._generate_base_config()
+        config += self._snippet("http")
         config += self._generate_upstreams(agents)
         config += self._generate_server_block(agents)
         return config
+
+    def _snippet(self, kind: str) -> str:
+        """
+        Return this server's operator-kept nginx section of the given kind.
+
+        An absent file means no section. A file that exists but cannot be read
+        raises: generation fails and the config already deployed stays, so a
+        block an operator put in place is never dropped silently.
+        """
+        if not self.snippet_dir or not self.server_id:
+            return ""
+        path = self.snippet_dir / f"{self.server_id}.{kind}.conf"
+        if not path.exists():
+            return ""
+        text = path.read_text()
+        logger.info(f"Inlining nginx {kind} section from {path}")
+        return f"    # --- operator section: {path} ---\n{text.rstrip()}\n    # --- end operator section ---\n\n"
 
     def _generate_base_config(self) -> str:
         """Generate base nginx configuration."""
@@ -635,6 +659,7 @@ http {
             add_header Content-Type text/plain;
         }}
 """
+            server += self._snippet("server")
         else:
             # HTTP-only config for Cloudflare SSL termination
             server = f"""    # === {"MAIN" if is_main else "AGENT"} SERVER ({self.hostname}) ===
@@ -659,6 +684,7 @@ http {
             access_log off;
         }}
 """
+            server += self._snippet("server")
 
         # Main server only: Manager UI, Jailbreaker, Agent GUI, CIRISLens
         if is_main:

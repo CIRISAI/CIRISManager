@@ -34,7 +34,9 @@ class TestAuthConfig:
 
                     assert result is True
                     mock_init.assert_called_once_with(
-                        google_client_id="file-client-id", google_client_secret="file-client-secret"
+                        google_client_id="file-client-id",
+                        google_client_secret="file-client-secret",
+                        allowed_redirect_hosts=set(),
                     )
 
     def test_load_oauth_config_file_error(self):
@@ -52,7 +54,9 @@ class TestAuthConfig:
 
                     # Should fall back to env vars
                     assert result is False
-                    mock_init.assert_not_called()
+                    mock_init.assert_called_once_with(
+                        allowed_redirect_hosts=set()
+                    )  # token checks only, no browser login
 
     def test_load_oauth_config_from_env(self):
         """Test loading OAuth config from environment variables."""
@@ -73,6 +77,7 @@ class TestAuthConfig:
                         mock_init.assert_called_once_with(
                             google_client_id="env-client-id",
                             google_client_secret="env-client-secret",
+                            allowed_redirect_hosts=set(),
                         )
 
     def test_load_oauth_config_no_credentials(self):
@@ -85,7 +90,9 @@ class TestAuthConfig:
                         result = load_oauth_config()
 
                         assert result is False
-                        mock_init.assert_not_called()
+                        mock_init.assert_called_once_with(
+                            allowed_redirect_hosts=set()
+                        )  # token checks only, no browser login
 
     def test_load_oauth_config_partial_env(self):
         """Test loading OAuth config with partial environment variables."""
@@ -97,7 +104,9 @@ class TestAuthConfig:
                         result = load_oauth_config()
 
                         assert result is False
-                        mock_init.assert_not_called()
+                        mock_init.assert_called_once_with(
+                            allowed_redirect_hosts=set()
+                        )  # token checks only, no browser login
 
 
 class TestAuthConfigMode:

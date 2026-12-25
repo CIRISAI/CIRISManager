@@ -135,6 +135,8 @@ class CIRISManager:
                     container_name=self.config.nginx.container_name,
                     hostname=main_server.hostname,
                     manager_address=f"{manager_vpc_ip}:8888",
+                    server_id="main",
+                    snippet_dir=self.config.nginx.snippet_dir,
                 )
                 logger.info(
                     f"✅ Initialized Nginx Manager for main server ({main_server.hostname})"
@@ -150,6 +152,8 @@ class CIRISManager:
                             container_name="ciris-nginx",  # Standard nginx container name
                             hostname=server.hostname,
                             web_client_origin=server.web_client_origin,
+                            server_id=server.server_id,
+                            snippet_dir=self.config.nginx.snippet_dir,
                         )
                         logger.info(
                             f"✅ Initialized Nginx Manager for remote server {server.server_id} ({server.hostname})"
@@ -414,7 +418,6 @@ class CIRISManager:
 
         # NOTE: We defer ownership changes until AFTER all files are written
         # This ensures the manager can write docker-compose.yml and init scripts
-        import os
         import subprocess
         import shutil
 
@@ -1949,11 +1952,14 @@ class CIRISManager:
             app.include_router(server_router, prefix="/manager/v1")
             logger.info("Server management routes mounted at /manager/v1/servers")
 
-            # Include auth routes if in production mode OR dev mode is enabled
-            # Dev mode needs auth routes for the /dev/token endpoint
-            dev_mode = os.getenv("CIRIS_DEV_MODE") == "true"
+            # Include auth routes if in production mode OR dev mode is enabled.
+            # Dev mode (mock login, /dev/token) is honoured only when the manager
+            # listens on loopback; see dev_mode_allowed().
+            from .api.auth_routes import dev_mode_allowed
+
+            dev_mode = dev_mode_allowed(self.config.manager.host)
             if self.config.auth.mode == "production" or dev_mode:
-                auth_router = create_auth_routes()
+                auth_router = create_auth_routes(allow_dev_token=dev_mode)
                 app.include_router(auth_router, prefix="/manager/v1")
                 if dev_mode:
                     logger.info("Auth routes mounted (dev mode enabled)")
@@ -1992,7 +1998,10 @@ class CIRISManager:
                 logger.warning(f"Could not mount v2 API: {e}")
 
             # Load OAuth configuration
-            if not load_oauth_config():
+            redirect_hosts = {s.hostname for s in self.config.servers if s.hostname}
+            if not load_oauth_config(
+                bind_host=self.config.manager.host, allowed_redirect_hosts=redirect_hosts
+            ):
                 logger.warning("OAuth not configured. Authentication will not work.")
             else:
                 logger.info("OAuth configured successfully")
@@ -2505,7 +2514,6 @@ async def main() -> None:
     """Main entry point for CIRISManager."""
     # Setup file-based logging
     from ciris_manager.logging_config import setup_logging
-    import os
 
     # Set up logging before anything else
     # Use /var/log if available, otherwise fallback to local directory

@@ -309,6 +309,26 @@ class AuthService:
         return payload
 
 
+class LoginNotConfigured(RuntimeError):
+    """No browser login provider is configured on this manager."""
+
+
+class UnconfiguredOAuthProvider:
+    """
+    Stands in when no Google client is configured. Browser logins are refused;
+    tokens issued on the host (ciris-manager-mint-token) are still checked.
+    """
+
+    async def get_authorization_url(self, state: str, redirect_uri: str) -> str:
+        raise LoginNotConfigured("Google login is not configured on this manager")
+
+    async def exchange_code_for_token(self, code: str, redirect_uri: str) -> OAuthToken:
+        raise LoginNotConfigured("Google login is not configured on this manager")
+
+    async def get_user_info(self, access_token: str) -> OAuthUser:
+        raise LoginNotConfigured("Google login is not configured on this manager")
+
+
 class MockOAuthProvider:
     """Mock OAuth provider for local development."""
 

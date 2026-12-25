@@ -15,6 +15,7 @@ def pytest_configure(config):
     os.environ["DISABLE_RATE_LIMIT"] = "true"
     os.environ["CIRIS_TEST_MODE"] = "true"
     os.environ["MANAGER_JWT_SECRET"] = "test-secret-key-for-testing"
+    os.environ["MANAGER_AUTH_SECRET"] = "test-auth-secret-0123456789abcdef0123456789"
     os.environ["CIRIS_ENCRYPTION_SALT"] = "test-salt-sixteen-chars-long"
 
 
