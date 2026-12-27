@@ -34,7 +34,7 @@ class TestAuthServiceInitialization:
         service = init_auth_service(
             google_client_id="test-client-id",
             google_client_secret="test-client-secret",
-            jwt_secret="test-secret",
+            jwt_secret="test-secret-0123456789abcdef0123456789",
         )
 
         # Verify
@@ -55,8 +55,8 @@ class TestAuthServiceInitialization:
         mock_store = Mock()
         mock_user_store.return_value = mock_store
 
-        # Initialize service
-        service = init_auth_service()
+        # Initialize service: the mock is used only when the caller allows it
+        service = init_auth_service(allow_mock=True)
 
         # Verify mock provider is used
         assert isinstance(service, AuthService)
@@ -110,7 +110,7 @@ class TestURLHelpers:
         request.url.netloc = "example.com"
 
         uri = _get_redirect_uri(request, None)
-        assert uri == "https://example.com/manager/"
+        assert uri == "/manager/"
 
 
 class TestAuthRoutes:
@@ -439,7 +439,7 @@ class TestDevTokenEndpoint:
         app = FastAPI()
         app.dependency_overrides[get_auth_service] = lambda: mock_auth_service
 
-        router = create_auth_routes()
+        router = create_auth_routes(allow_dev_token=True)
         app.include_router(router, prefix="/manager/v1")
 
         client = TestClient(app)
@@ -510,7 +510,7 @@ class TestDevTokenIntegration:
         auth_service = init_auth_service(
             google_client_id="test-client-id",
             google_client_secret="test-client-secret",
-            jwt_secret="test-jwt-secret-for-testing",
+            jwt_secret="test-jwt-secret-for-testing-0123456789abcdef",
             db_path=temp_db_path,
         )
 
@@ -547,7 +547,7 @@ class TestDevTokenIntegration:
         auth_service = init_auth_service(
             google_client_id="test-client-id",
             google_client_secret="test-client-secret",
-            jwt_secret="test-jwt-secret-for-testing",
+            jwt_secret="test-jwt-secret-for-testing-0123456789abcdef",
             db_path=temp_db_path,
         )
 
@@ -575,7 +575,7 @@ class TestDevTokenIntegration:
         auth_service = init_auth_service(
             google_client_id="test-client-id",
             google_client_secret="test-client-secret",
-            jwt_secret="test-jwt-secret-for-testing",
+            jwt_secret="test-jwt-secret-for-testing-0123456789abcdef",
             db_path=temp_db_path,
         )
 
@@ -603,7 +603,7 @@ class TestDevTokenIntegration:
         auth_service = init_auth_service(
             google_client_id="test-client-id",
             google_client_secret="test-client-secret",
-            jwt_secret="test-jwt-secret-for-testing",
+            jwt_secret="test-jwt-secret-for-testing-0123456789abcdef",
             db_path=temp_db_path,
         )
 

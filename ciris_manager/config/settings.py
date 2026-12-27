@@ -83,6 +83,16 @@ class NginxConfig(BaseModel):
     container_name: str = Field(
         default="ciris-nginx", description="Name of the nginx Docker container"
     )
+    snippet_dir: Optional[str] = Field(
+        default=None,
+        description=(
+            "Directory of operator-kept nginx sections, inlined into each server's "
+            "generated nginx.conf: '<server_id>.http.conf' at the top of the http "
+            "block, '<server_id>.server.conf' at the top of the public server block. "
+            "They live on the manager host, not in this repository, so a temporary "
+            "block survives regeneration without being published."
+        ),
+    )
 
 
 class AuthConfig(BaseModel):

@@ -189,7 +189,9 @@ def create_jailbreaker_routes(jailbreaker_service: JailbreakerService) -> APIRou
             logger.error(f"Failed to get jailbreaker status: {e}")
             raise HTTPException(status_code=500, detail="Failed to get service status")
 
-    @router.post("/cleanup")
+    from ciris_manager.api.routes.dependencies import auth_dependency
+
+    @router.post("/cleanup", dependencies=[auth_dependency])
     async def cleanup_rate_limits():
         """
         Clean up old rate limit entries (admin endpoint).

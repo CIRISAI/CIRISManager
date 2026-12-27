@@ -8,6 +8,7 @@ This module provides common dependencies used across multiple route modules:
 - Deployment authentication
 """
 
+import hmac
 import logging
 from typing import Any, Dict, Optional
 
@@ -87,7 +88,12 @@ def _get_auth_dependency_runtime(
     """
     from ..auth_routes import get_auth_service
 
-    auth_service = get_auth_service()
+    try:
+        auth_service = get_auth_service()
+    except RuntimeError:
+        # No login is configured (no Google client, no signing secret):
+        # refuse, never let the request through.
+        raise HTTPException(status_code=503, detail="Login is not configured on this manager")
 
     # Try authorization header first
     result = auth_service.get_current_user(authorization)
@@ -212,7 +218,7 @@ async def deployment_auth(
     # Identify which repo this token belongs to
     source_repo = None
     for repo_type, repo_token in deploy_tokens.items():
-        if repo_token and token == repo_token:
+        if repo_token and hmac.compare_digest(token.encode(), repo_token.encode()):
             source_repo = repo_type
             break
 

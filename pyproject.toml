@@ -59,6 +59,7 @@ dev = [
 [project.scripts]
 ciris-manager = "ciris_manager.daemon:main"
 ciris-manager-client = "ciris_manager_client.main:main"
+ciris-manager-mint-token = "ciris_manager.mint_token:main"
 
 [project.urls]
 Homepage = "https://github.com/CIRISAI/CIRISManager"

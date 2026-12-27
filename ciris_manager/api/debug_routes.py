@@ -93,7 +93,10 @@ def create_debug_routes(manager: Any) -> APIRouter:
     Returns:
         Configured APIRouter for debug endpoints
     """
-    router = APIRouter(prefix="/debug", tags=["debug"])
+    from ciris_manager.api.routes.dependencies import auth_dependency
+
+    # Every debug route reads an agent's database: all of them need a login.
+    router = APIRouter(prefix="/debug", tags=["debug"], dependencies=[auth_dependency])
 
     def _get_db_dialect(container_name: str, docker_client: Any) -> str:
         """Detect database dialect (sqlite or postgres) from container."""
@@ -149,9 +152,10 @@ def create_debug_routes(manager: Any) -> APIRouter:
             if not query_upper.startswith("SELECT"):
                 raise ValueError("Only SELECT queries are allowed")
 
-            # Execute sqlite3 with JSON output
-            cmd = f'sqlite3 -json "{db_path}" "{query}"'
-            result = container.exec_run(["sh", "-c", cmd])
+            # sqlite3 gets the path and query as separate arguments, never
+            # through a shell. -readonly refuses writes; -safe refuses ATTACH,
+            # extensions and dot-commands that touch files or run programs.
+            result = container.exec_run(["sqlite3", "-readonly", "-safe", "-json", db_path, query])
 
             if result.exit_code != 0:
                 error_msg = result.output.decode("utf-8", errors="replace")
@@ -198,9 +202,12 @@ def create_debug_routes(manager: Any) -> APIRouter:
             if not query_upper.startswith("SELECT"):
                 raise ValueError("Only SELECT queries are allowed")
 
-            # Use psql with JSON output format
-            cmd = f"psql '{db_url}' -t -A -F',' -c \"{query}\""
-            result = container.exec_run(["sh", "-c", cmd])
+            # psql gets the URL and query as separate arguments, never through
+            # a shell, and runs them in a read-only transaction.
+            result = container.exec_run(
+                ["psql", db_url, "-X", "-t", "-A", "-F", ",", "-v", "ON_ERROR_STOP=1", "-c", query],
+                environment={"PGOPTIONS": "-c default_transaction_read_only=on"},
+            )
 
             if result.exit_code != 0:
                 error_msg = result.output.decode("utf-8", errors="replace")
