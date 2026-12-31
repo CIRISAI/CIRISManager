@@ -103,6 +103,26 @@ class TestRestartAgent:
             # Verify Docker restart was called
             mock_container.restart.assert_called_once_with(timeout=30)
 
+    def test_restart_on_a_named_server(self, client, mock_manager):
+        """The client sends `server_id`, as start and stop take it."""
+        with patch("ciris_manager.docker_discovery.DockerAgentDiscovery") as MockDiscovery:
+            agents = []
+            for server in ("scout1", "scout2"):
+                agent = Mock(server_id=server, occurrence_id=None)
+                agent.agent_id = "test-agent"
+                agent.container_name = f"ciris-test-agent-on-{server}"
+                agents.append(agent)
+            MockDiscovery.return_value.discover_agents.return_value = agents
+            docker_client = MagicMock()
+            mock_manager.docker_client.get_client.return_value = docker_client
+
+            assert client.post("/manager/v1/agents/test-agent/restart").status_code == 409
+            response = client.post("/manager/v1/agents/test-agent/restart?server_id=scout2")
+
+            assert response.status_code == 200
+            mock_manager.docker_client.get_client.assert_called_once_with("scout2")
+            docker_client.containers.get.assert_called_once_with("ciris-test-agent-on-scout2")
+
     def test_restart_nonexistent_agent(self, client, mock_manager):
         """Test restarting a non-existent agent."""
         # Agent not in registry
