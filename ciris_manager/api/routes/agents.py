@@ -1070,7 +1070,7 @@ async def request_shutdown_agent(
 async def restart_agent(
     agent_id: str,
     occurrence_id: Optional[str] = None,
-    server_id_param: Optional[str] = None,
+    server_id: Optional[str] = None,
     manager: Any = Depends(get_manager),
     user: dict = auth_dependency,
 ) -> Dict[str, str]:
@@ -1084,7 +1084,7 @@ async def restart_agent(
         )
         agents = discovery.discover_agents()
 
-        discovered_agent = _resolve_unique_agent(agents, agent_id, occurrence_id, server_id_param)
+        discovered_agent = _resolve_unique_agent(agents, agent_id, occurrence_id, server_id)
 
         container_name = discovered_agent.container_name
         server_id = discovered_agent.server_id
