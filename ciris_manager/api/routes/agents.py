@@ -1029,7 +1029,8 @@ async def request_shutdown_agent(
                 response = await client.post(
                     f"{agent_url}/v1/system/shutdown",
                     headers=headers,
-                    json={"reason": reason},
+                    # The agent requires `confirm`; without it every request is a 422.
+                    json={"reason": reason, "confirm": True},
                 )
 
                 if response.status_code == 200:
